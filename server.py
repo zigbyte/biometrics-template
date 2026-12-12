@@ -17,6 +17,7 @@ import logging
 import math
 import os
 import re
+import threading
 import time
 import weakref
 from collections import defaultdict
@@ -41,6 +42,8 @@ from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+from mcp_oauth import McpOAuthPasscodeMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -312,6 +315,9 @@ DELETE_ANNOTATIONS = {
 STRENGTH_COLLECTION = os.environ.get("STRENGTH_COLLECTION", "strength_logs")
 MINDFULNESS_COLLECTION = os.environ.get("MINDFULNESS_COLLECTION", "mindfulness_logs")
 CHECKIN_COLLECTION = os.environ.get("CHECKIN_COLLECTION", "daily_checkins")
+GOALS_COLLECTION = os.environ.get("GOALS_COLLECTION", "user_goals")
+PROFILE_COLLECTION = os.environ.get("PROFILE_COLLECTION", "user_profile")
+BODY_SCANS_COLLECTION = os.environ.get("BODY_SCANS_COLLECTION", "body_scans")
 PROFILE_COLLECTION = os.environ.get("PROFILE_COLLECTION", "user_profile")
 GLUCOSE_COLLECTION = os.environ.get("GLUCOSE_COLLECTION", "glucose_days")
 SUPPLEMENTS_COLLECTION = os.environ.get("SUPPLEMENTS_COLLECTION", "supplement_med_logs")
@@ -739,44 +745,61 @@ def _get_firestore_client() -> Any:
 
 
 mcp = FastMCP(
-    name="Google Health Bridge",
+    name="Biometrics",
     instructions=(
         "Personal health bridge to Google Health API v4 and Firestore logs (dates use YYYY-MM-DD). "
         "Routing guide: "
         "(1) Combined daily overview: use get_daily_cut_summary for an all-in-one daily view of TDEE, macros, hydration, weight, sleep, recovery vitals, and check-ins. "
         "(2) Sleep, heart rate & recovery: get_sleep, get_heart_rate, get_daily_hrv, get_recovery_vitals (RHR, HRV, SpO2, respiratory rate). "
         "(3) Activity, steps & workouts: get_steps, get_daily_energy (TDEE & active zone minutes), get_exercises, and strength training (log_strength_sets, get_strength_logs, delete_strength_log). "
-        "(4) Body & weight: get_body_composition (weight, body fat %). "
+        "(4) Body & weight: get_body_composition (weight, body fat %) and structured scans (log_body_scan, get_body_scans). "
         "(5) Nutrition, meals & hydration: get_meals, log_meal, delete_meals, get_hydration, log_water, delete_hydration_logs. "
         "(6) FreeStyle Libre CGM & glucose: get_glucose for CGM readings, TIR/TBR/TAR, GMI, fasting glucose, and post-meal glucose spikes. "
         "(7) Supplements, vitamins & medications: log_supplement_or_med, get_supplement_med_logs, delete_supplement_med_log. "
         "(8) Progressive streaks: get_streaks and update_streak_rules for steps, CGM TIR, strength, and protein tracks/level-ups. "
-        "(9) Profile, health goals & milestones: get_user_profile and update_user_goals (targets, recomp band, milestones), plus daily check-ins (log_daily_checkin, get_daily_checkins), mindfulness (log_mindfulness_session, get_mindfulness_logs, delete_mindfulness_log), and raw queries (query_health_data_type)."
+        "(9) Profile, health goals & milestones: get_user_profile, set_profile/get_profile (lean-mass anchor), update_user_goals, set_goals/get_goals (phases, maintenance breaks, cycle-synced deficits), daily check-ins (log_daily_checkin, get_daily_checkins), mindfulness (log_mindfulness_session, get_mindfulness_logs, delete_mindfulness_log), and raw queries (query_health_data_type)."
     ),
-    auth=_build_auth_provider(),
 )
+
+_google_token_lock = threading.Lock()
+_cached_google_token: dict[str, Any] = {"access_token": None, "expires_at": 0.0}
 
 
 def _get_verified_token() -> str:
-    """Return the upstream Google OAuth access token, enforcing ALLOWED_EMAIL (fail-closed)."""
-    access_token = get_access_token()
-    if access_token is None or not access_token.token:
-        raise PermissionError("No authenticated Google OAuth token available.")
+    """Return a valid upstream Google OAuth access token refreshed via GOOGLE_REFRESH_TOKEN."""
+    now = time.time()
+    with _google_token_lock:
+        if _cached_google_token["access_token"] and now < _cached_google_token["expires_at"] - 300:
+            return _cached_google_token["access_token"]
 
-    allowed_email = os.environ.get("ALLOWED_EMAIL", "").strip().lower()
-    if not allowed_email:
-        logger.error("ALLOWED_EMAIL is not configured; denying access (fail-closed).")
-        raise PermissionError(
-            "Server access denied: ALLOWED_EMAIL is not configured."
-        )
-    claims = access_token.claims or {}
-    user_email = str(claims.get("email", "")).strip().lower()
-    if not user_email or user_email != allowed_email:
-        raise PermissionError(
-            f"Access denied for '{user_email or 'unknown'}'. This personal bridge is restricted."
-        )
+        client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+        client_secret = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
+        refresh_token = os.environ.get("GOOGLE_REFRESH_TOKEN", "").strip()
+        if not client_id or not client_secret or not refresh_token:
+            raise PermissionError(
+                "Missing GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, or GOOGLE_REFRESH_TOKEN for Google Health API."
+            )
 
-    return access_token.token
+        resp = httpx.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token",
+            },
+            timeout=15.0,
+        )
+        if resp.status_code != 200:
+            raise PermissionError(f"Failed to refresh Google Health OAuth token ({resp.status_code}).")
+        payload = resp.json()
+        token = payload.get("access_token")
+        if not token:
+            raise PermissionError("Google token endpoint returned no access_token.")
+        expires_in = int(payload.get("expires_in", 3600))
+        _cached_google_token["access_token"] = token
+        _cached_google_token["expires_at"] = now + expires_in
+        return token
 
 
 def _parse_date(date_str: str) -> datetime:
@@ -2449,6 +2472,9 @@ async def log_daily_checkin(
     energy_level: float | None = None,
     waist_in: float | None = None,
     waist_cm: float | None = None,
+    hip_in: float | None = None,
+    hip_cm: float | None = None,
+    fasting_glucose_mmol: float | None = None,
     notes: str | None = None,
 ) -> dict[str, Any]:
     """
@@ -2501,6 +2527,14 @@ async def log_daily_checkin(
     elif waist_cm is not None:
         doc["waist_cm"] = round(float(waist_cm), 1)
         doc["waist_in"] = round(float(waist_cm) / 2.54, 2)
+    if hip_in is not None:
+        doc["hip_in"] = round(float(hip_in), 2)
+        doc["hip_cm"] = round(float(hip_in) * 2.54, 1)
+    elif hip_cm is not None:
+        doc["hip_cm"] = round(float(hip_cm), 1)
+        doc["hip_in"] = round(float(hip_cm) / 2.54, 2)
+    if fasting_glucose_mmol is not None:
+        doc["fasting_glucose_mmol"] = round(float(fasting_glucose_mmol), 2)
     if notes is not None:
         doc["notes"] = notes.strip()
 
@@ -4402,12 +4436,251 @@ class FilterOAuthScopesMiddleware:
         await self.app(scope, receive, send)
 
 
+def _merge_profile_defaults(stored: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(stored or {})
+    if "sex" not in merged and os.environ.get("USER_SEX"):
+        merged["sex"] = os.environ["USER_SEX"].strip()
+    if "birth_year" not in merged and os.environ.get("USER_BIRTH_YEAR"):
+        try:
+            merged["birth_year"] = int(os.environ["USER_BIRTH_YEAR"])
+        except ValueError:
+            pass
+    if "height_cm" not in merged and os.environ.get("USER_HEIGHT_CM"):
+        try:
+            merged["height_cm"] = float(os.environ["USER_HEIGHT_CM"])
+        except ValueError:
+            pass
+    return merged
+
+
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
+async def set_goals(
+    primary_goal: str | None = None,
+    baseline_weight_lbs: float | None = None,
+    baseline_weight_kg: float | None = None,
+    baseline_date: str | None = None,
+    target_weight_lbs: float | None = None,
+    target_weight_kg: float | None = None,
+    target_body_fat_pct: float | None = None,
+    target_waist_in: float | None = None,
+    target_waist_cm: float | None = None,
+    phases: list[dict[str, Any]] | None = None,
+    daily_calorie_target: float | None = None,
+    daily_deficit_target_kcal: float | None = None,
+    follicular_deficit_target_kcal: float | None = None,
+    low_energy_week_deficit_target_kcal: float | None = None,
+    protein_target_g: float | None = None,
+    carbs_target_g: float | None = None,
+    fat_target_g: float | None = None,
+    daily_steps_target: int | None = None,
+    daily_water_ml_target: float | None = None,
+    sleep_hours_target: float | None = None,
+    weekly_strength_sessions_target: int | None = None,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """
+    Set or update personal goals, baseline, phased roadmap (including maintenance breaks),
+    daily targets, and cycle-synced deficit targets in Firestore (`user_goals/current`).
+    """
+    _get_verified_token()
+    doc: dict[str, Any] = {
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if primary_goal is not None:
+        doc["primary_goal"] = primary_goal.strip()
+    if baseline_weight_lbs is not None:
+        doc["baseline_weight_lbs"] = round(float(baseline_weight_lbs), 2)
+        doc["baseline_weight_kg"] = round(float(baseline_weight_lbs) * 0.45359237, 2)
+    elif baseline_weight_kg is not None:
+        doc["baseline_weight_kg"] = round(float(baseline_weight_kg), 2)
+        doc["baseline_weight_lbs"] = round(float(baseline_weight_kg) / 0.45359237, 2)
+    if baseline_date is not None:
+        doc["baseline_date"] = _parse_date(baseline_date).date().isoformat()
+    if target_weight_lbs is not None:
+        doc["target_weight_lbs"] = round(float(target_weight_lbs), 2)
+        doc["target_weight_kg"] = round(float(target_weight_lbs) * 0.45359237, 2)
+    elif target_weight_kg is not None:
+        doc["target_weight_kg"] = round(float(target_weight_kg), 2)
+        doc["target_weight_lbs"] = round(float(target_weight_kg) / 0.45359237, 2)
+    if target_body_fat_pct is not None:
+        doc["target_body_fat_pct"] = round(float(target_body_fat_pct), 1)
+    if target_waist_in is not None:
+        doc["target_waist_in"] = round(float(target_waist_in), 2)
+        doc["target_waist_cm"] = round(float(target_waist_in) * 2.54, 1)
+    elif target_waist_cm is not None:
+        doc["target_waist_cm"] = round(float(target_waist_cm), 1)
+        doc["target_waist_in"] = round(float(target_waist_cm) / 2.54, 2)
+    if phases is not None:
+        doc["phases"] = phases
+    if daily_calorie_target is not None:
+        doc["daily_calorie_target"] = round(float(daily_calorie_target), 1)
+    if daily_deficit_target_kcal is not None:
+        doc["daily_deficit_target_kcal"] = round(float(daily_deficit_target_kcal), 1)
+    if follicular_deficit_target_kcal is not None:
+        doc["follicular_deficit_target_kcal"] = round(float(follicular_deficit_target_kcal), 1)
+    if low_energy_week_deficit_target_kcal is not None:
+        doc["low_energy_week_deficit_target_kcal"] = round(float(low_energy_week_deficit_target_kcal), 1)
+    if protein_target_g is not None:
+        doc["protein_target_g"] = round(float(protein_target_g), 1)
+    if carbs_target_g is not None:
+        doc["carbs_target_g"] = round(float(carbs_target_g), 1)
+    if fat_target_g is not None:
+        doc["fat_target_g"] = round(float(fat_target_g), 1)
+    if daily_steps_target is not None:
+        doc["daily_steps_target"] = int(daily_steps_target)
+    if daily_water_ml_target is not None:
+        doc["daily_water_ml_target"] = round(float(daily_water_ml_target), 1)
+    if sleep_hours_target is not None:
+        doc["sleep_hours_target"] = round(float(sleep_hours_target), 2)
+    if weekly_strength_sessions_target is not None:
+        doc["weekly_strength_sessions_target"] = int(weekly_strength_sessions_target)
+    if notes is not None:
+        doc["notes"] = notes.strip()
+
+    db = _get_firestore_client()
+    doc_ref = db.collection(GOALS_COLLECTION).document("current")
+    await doc_ref.set(doc, merge=True)
+    snap = await doc_ref.get()
+    return {"status": "updated", "goals": snap.to_dict() or doc}
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def get_goals() -> dict[str, Any]:
+    """Read personal goals, phases, daily targets, and cycle-synced deficit targets from Firestore."""
+    _get_verified_token()
+    db = _get_firestore_client()
+    snap = await db.collection(GOALS_COLLECTION).document("current").get()
+    return {"configured": snap.exists, "goals": snap.to_dict() if snap.exists else None}
+
+
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
+async def set_profile(
+    sex: str | None = None,
+    birth_year: int | None = None,
+    height_cm: float | None = None,
+    ffm_lbs: float | None = None,
+    ffm_kg: float | None = None,
+    ffm_source: str | None = None,
+    ffm_date: str | None = None,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """Set or update profile and reference lean-mass anchor in Firestore (`user_profile/current`)."""
+    _get_verified_token()
+    doc: dict[str, Any] = {
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if sex is not None:
+        doc["sex"] = sex.strip()
+    if birth_year is not None:
+        doc["birth_year"] = int(birth_year)
+    if height_cm is not None:
+        doc["height_cm"] = round(float(height_cm), 1)
+    if ffm_lbs is not None:
+        doc["ffm_lbs"] = round(float(ffm_lbs), 2)
+        doc["ffm_kg"] = round(float(ffm_lbs) * 0.45359237, 2)
+    elif ffm_kg is not None:
+        doc["ffm_kg"] = round(float(ffm_kg), 2)
+        doc["ffm_lbs"] = round(float(ffm_kg) / 0.45359237, 2)
+    if ffm_source is not None:
+        doc["ffm_source"] = ffm_source.strip()
+    if ffm_date is not None:
+        doc["ffm_date"] = _parse_date(ffm_date).date().isoformat()
+    if notes is not None:
+        doc["notes"] = notes.strip()
+
+    db = _get_firestore_client()
+    doc_ref = db.collection(PROFILE_COLLECTION).document("current")
+    await doc_ref.set(doc, merge=True)
+    snap = await doc_ref.get()
+    return {"status": "updated", "profile": _merge_profile_defaults(snap.to_dict() or doc)}
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def get_profile() -> dict[str, Any]:
+    """Read profile & reference lean-mass anchor from Firestore (with env defaults)."""
+    _get_verified_token()
+    db = _get_firestore_client()
+    snap = await db.collection(PROFILE_COLLECTION).document("current").get()
+    merged = _merge_profile_defaults(snap.to_dict() if snap.exists else {})
+    return {"configured": bool(merged), "profile": merged}
+
+
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
+async def log_body_scan(
+    date: str | None = None,
+    weight_lbs: float | None = None,
+    weight_kg: float | None = None,
+    body_fat_pct: float | None = None,
+    lean_mass_lbs: float | None = None,
+    lean_mass_kg: float | None = None,
+    visceral_fat: float | None = None,
+    source: str | None = None,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """Log a structured body-composition scan (AFit, DEXA, smart scale) in Firestore (`body_scans`)."""
+    _get_verified_token()
+    day = _parse_date(date).date().isoformat() if date else datetime.now(USER_TZ).date().isoformat()
+    doc: dict[str, Any] = {
+        "date": day,
+        "logged_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if weight_lbs is not None:
+        doc["weight_lbs"] = round(float(weight_lbs), 2)
+        doc["weight_kg"] = round(float(weight_lbs) * 0.45359237, 2)
+    elif weight_kg is not None:
+        doc["weight_kg"] = round(float(weight_kg), 2)
+        doc["weight_lbs"] = round(float(weight_kg) / 0.45359237, 2)
+    if body_fat_pct is not None:
+        doc["body_fat_pct"] = round(float(body_fat_pct), 2)
+    if lean_mass_lbs is not None:
+        doc["lean_mass_lbs"] = round(float(lean_mass_lbs), 2)
+        doc["lean_mass_kg"] = round(float(lean_mass_lbs) * 0.45359237, 2)
+    elif lean_mass_kg is not None:
+        doc["lean_mass_kg"] = round(float(lean_mass_kg), 2)
+        doc["lean_mass_lbs"] = round(float(lean_mass_kg) / 0.45359237, 2)
+    if visceral_fat is not None:
+        doc["visceral_fat"] = round(float(visceral_fat), 2)
+    if source is not None:
+        doc["source"] = source.strip()
+    if notes is not None:
+        doc["notes"] = notes.strip()
+
+    db = _get_firestore_client()
+    _, doc_ref = await db.collection(BODY_SCANS_COLLECTION).add(doc)
+    return {"status": "logged", "id": doc_ref.id, "scan": doc}
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def get_body_scans(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Read structured body-composition scans from Firestore (`body_scans`)."""
+    _get_verified_token()
+    clamped_limit = max(1, min(int(limit), 100))
+    db = _get_firestore_client()
+    query = db.collection(BODY_SCANS_COLLECTION)
+    if start_date:
+        query = query.where("date", ">=", _parse_date(start_date).date().isoformat())
+    if end_date:
+        query = query.where("date", "<=", _parse_date(end_date).date().isoformat())
+
+    docs = [doc async for doc in query.stream()]
+    scans = [{"id": d.id, **(d.to_dict() or {})} for d in docs]
+    scans.sort(key=lambda s: (s.get("date", ""), s.get("logged_at", "")), reverse=True)
+    return {"count": min(len(scans), clamped_limit), "scans": scans[:clamped_limit]}
+
+
 def _create_http_app() -> Any:
+    mcp_auth_token = os.environ.get("MCP_AUTH_TOKEN", "").strip()
+    if not mcp_auth_token:
+        raise RuntimeError("MCP_AUTH_TOKEN environment variable must be set.")
     return mcp.http_app(
         path="/mcp",
         stateless_http=True,
         json_response=True,
-        middleware=[Middleware(FilterOAuthScopesMiddleware)],
+        middleware=[Middleware(McpOAuthPasscodeMiddleware, mcp_auth_token=mcp_auth_token)],
     )
 
 
