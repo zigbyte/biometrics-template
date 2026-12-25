@@ -1239,10 +1239,10 @@ async def get_exercises(
     """
     tz_name, zone = await _load_user_tz()
     start, end = _default_date_range(start_date, end_date, default_days=14, tz=zone)
-    end_exclusive = _next_day_iso(end)
+    start_utc, end_utc = _utc_bounds_for_local_dates(start, end, tz=zone)
     filter_expr = (
-        f'exercise.interval.civil_start_time >= "{start}T00:00:00" '
-        f'AND exercise.interval.civil_start_time < "{end_exclusive}T00:00:00"'
+        f'exercise.interval.start_time >= "{start_utc}" '
+        f'AND exercise.interval.start_time < "{end_utc}"'
     )
 
     points = await _fetch_data_points(
@@ -1298,10 +1298,10 @@ async def get_meals(
     """
     tz_name, zone = await _load_user_tz()
     start, end = _default_date_range(start_date, end_date, default_days=2, tz=zone)
-    end_exclusive = _next_day_iso(end)
+    start_utc, end_utc = _utc_bounds_for_local_dates(start, end, tz=zone)
     filter_expr = (
-        f'nutrition_log.interval.civil_start_time >= "{start}T00:00:00" '
-        f'AND nutrition_log.interval.civil_start_time < "{end_exclusive}T00:00:00"'
+        f'nutrition_log.interval.start_time >= "{start_utc}" '
+        f'AND nutrition_log.interval.start_time < "{end_utc}"'
     )
 
     points = await _fetch_data_points(
@@ -1427,10 +1427,10 @@ async def get_hydration(
     """
     tz_name, zone = await _load_user_tz()
     start, end = _default_date_range(start_date, end_date, default_days=2, tz=zone)
-    end_exclusive = _next_day_iso(end)
+    start_utc, end_utc = _utc_bounds_for_local_dates(start, end, tz=zone)
     filter_expr = (
-        f'hydration_log.interval.civil_start_time >= "{start}T00:00:00" '
-        f'AND hydration_log.interval.civil_start_time < "{end_exclusive}T00:00:00"'
+        f'hydration_log.interval.start_time >= "{start_utc}" '
+        f'AND hydration_log.interval.start_time < "{end_utc}"'
     )
 
     points = await _fetch_data_points(
@@ -1443,7 +1443,7 @@ async def get_hydration(
         hl = pt.get("hydrationLog", {})
         interval = hl.get("interval", {})
         civil_date = interval.get("civilStartTime", {}).get("date")
-        day = _format_proto_date(civil_date or interval.get("startTime"), tz=zone)
+        day = _format_proto_date(interval.get("startTime") or civil_date, tz=zone)
         ml = float(hl.get("amountConsumed", {}).get("milliliters") or 0)
         if ml > 0:
             daily_ml[day] += ml
@@ -1984,7 +1984,7 @@ async def get_daily_cut_summary(
         nl = pt.get("nutritionLog", {})
         interval = nl.get("interval", {})
         day = _format_proto_date(
-            interval.get("civilStartTime", {}).get("date") or interval.get("startTime"),
+            interval.get("startTime") or interval.get("civilStartTime", {}).get("date"),
             tz=zone,
         )
         food_key = str(nl.get("foodDisplayName") or nl.get("food") or "").strip().lower()
@@ -4049,7 +4049,7 @@ async def _evaluate_and_sync_streaks(
                     nl = pt.get("nutritionLog", {})
                     interval = nl.get("interval", {})
                     day = _format_proto_date(
-                        interval.get("civilStartTime", {}).get("date") or interval.get("startTime"),
+                        interval.get("startTime") or interval.get("civilStartTime", {}).get("date"),
                         tz=zone,
                     )
                     food_key = str(nl.get("foodDisplayName") or nl.get("food") or "").strip().lower()
