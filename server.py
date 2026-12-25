@@ -878,6 +878,30 @@ def _next_day_iso(date_str: str) -> str:
     return (_parse_date(date_str).date() + timedelta(days=1)).isoformat()
 
 
+def _prev_day_iso(date_str: str) -> str:
+    return (_parse_date(date_str).date() - timedelta(days=1)).isoformat()
+
+
+def _point_in_local_range(
+    interval: dict[str, Any],
+    start_utc: str,
+    end_utc: str,
+    start_local: str,
+    end_local: str,
+    tz: str | ZoneInfo | None = None,
+) -> bool:
+    start_ts = interval.get("startTime")
+    if isinstance(start_ts, str) and start_ts:
+        local_day = _iso_to_local_date(start_ts, tz=tz)
+        if local_day != "unknown":
+            return start_local <= local_day <= end_local
+    civil_date = (interval.get("civilStartTime") or {}).get("date")
+    day = _format_proto_date(civil_date, tz=tz)
+    if day != "unknown":
+        return start_local <= day <= end_local
+    return True
+
+
 def _local_day_bounds_utc(
     date_str: str, tz: str | ZoneInfo | None = None
 ) -> tuple[datetime, datetime]:
@@ -1240,14 +1264,21 @@ async def get_exercises(
     tz_name, zone = await _load_user_tz()
     start, end = _default_date_range(start_date, end_date, default_days=14, tz=zone)
     start_utc, end_utc = _utc_bounds_for_local_dates(start, end, tz=zone)
+    pad_start = _prev_day_iso(start)
+    pad_end = _next_day_iso(_next_day_iso(end))
     filter_expr = (
-        f'exercise.interval.start_time >= "{start_utc}" '
-        f'AND exercise.interval.start_time < "{end_utc}"'
+        f'exercise.interval.civil_start_time >= "{pad_start}T00:00:00" '
+        f'AND exercise.interval.civil_start_time < "{pad_end}T00:00:00"'
     )
 
-    points = await _fetch_data_points(
+    raw_points = await _fetch_data_points(
         "exercise", filter_expr=filter_expr, page_size=200
     )
+    points = [
+        pt
+        for pt in raw_points
+        if _point_in_local_range(pt.get("exercise", {}).get("interval", {}), start_utc, end_utc, start, end, zone)
+    ]
     return {
         "timezone": tz_name,
         "start_date": start,
@@ -1299,14 +1330,21 @@ async def get_meals(
     tz_name, zone = await _load_user_tz()
     start, end = _default_date_range(start_date, end_date, default_days=2, tz=zone)
     start_utc, end_utc = _utc_bounds_for_local_dates(start, end, tz=zone)
+    pad_start = _prev_day_iso(start)
+    pad_end = _next_day_iso(_next_day_iso(end))
     filter_expr = (
-        f'nutrition_log.interval.start_time >= "{start_utc}" '
-        f'AND nutrition_log.interval.start_time < "{end_utc}"'
+        f'nutrition_log.interval.civil_start_time >= "{pad_start}T00:00:00" '
+        f'AND nutrition_log.interval.civil_start_time < "{pad_end}T00:00:00"'
     )
 
-    points = await _fetch_data_points(
+    raw_points = await _fetch_data_points(
         "nutrition-log", filter_expr=filter_expr, page_size=200
     )
+    points = [
+        pt
+        for pt in raw_points
+        if _point_in_local_range(pt.get("nutritionLog", {}).get("interval", {}), start_utc, end_utc, start, end, zone)
+    ]
     return {
         "timezone": tz_name,
         "start_date": start,
@@ -1428,14 +1466,21 @@ async def get_hydration(
     tz_name, zone = await _load_user_tz()
     start, end = _default_date_range(start_date, end_date, default_days=2, tz=zone)
     start_utc, end_utc = _utc_bounds_for_local_dates(start, end, tz=zone)
+    pad_start = _prev_day_iso(start)
+    pad_end = _next_day_iso(_next_day_iso(end))
     filter_expr = (
-        f'hydration_log.interval.start_time >= "{start_utc}" '
-        f'AND hydration_log.interval.start_time < "{end_utc}"'
+        f'hydration_log.interval.civil_start_time >= "{pad_start}T00:00:00" '
+        f'AND hydration_log.interval.civil_start_time < "{pad_end}T00:00:00"'
     )
 
-    points = await _fetch_data_points(
+    raw_points = await _fetch_data_points(
         "hydration-log", filter_expr=filter_expr, page_size=200
     )
+    points = [
+        pt
+        for pt in raw_points
+        if _point_in_local_range(pt.get("hydrationLog", {}).get("interval", {}), start_utc, end_utc, start, end, zone)
+    ]
 
     daily_ml: dict[str, float] = defaultdict(float)
     logs: list[dict[str, Any]] = []
