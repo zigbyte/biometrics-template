@@ -331,7 +331,42 @@ LLU_TREND_MAP = {
     4: ("↗", "rising"),
     5: ("↑", "rising_quickly"),
 }
-USER_TIMEZONE_NAME = os.environ.get("USER_TIMEZONE", "UTC").strip() or "UTC"
+def _get_env_timezone_name() -> str:
+    return os.environ.get("USER_TIMEZONE", "UTC").strip() or "UTC"
+
+
+def _resolve_tz(tz: str | ZoneInfo | None = None) -> tuple[str, ZoneInfo]:
+    """Resolve a timezone name or ZoneInfo, falling back to USER_TIMEZONE env var."""
+    if isinstance(tz, ZoneInfo):
+        return getattr(tz, "key", str(tz)), tz
+    if isinstance(tz, str) and tz.strip():
+        name = tz.strip()
+        return name, ZoneInfo(name)
+    name = _get_env_timezone_name()
+    return name, ZoneInfo(name)
+
+
+def _get_user_tz() -> ZoneInfo:
+    return _resolve_tz()[1]
+
+
+async def _load_user_tz() -> tuple[str, ZoneInfo]:
+    """Load the user's timezone dynamically from Firestore user_profile, falling back to USER_TIMEZONE env."""
+    try:
+        db = _get_firestore_client()
+        snap = await db.collection(PROFILE_COLLECTION).document("current").get()
+        if snap.exists:
+            data = snap.to_dict() or {}
+            tz_name = data.get("timezone") or (data.get("physiology") or {}).get("timezone")
+            if isinstance(tz_name, str) and tz_name.strip():
+                cleaned = tz_name.strip()
+                return cleaned, ZoneInfo(cleaned)
+    except Exception as exc:
+        logger.debug("Falling back to USER_TIMEZONE env var (%s)", exc)
+    return _resolve_tz()
+
+
+USER_TIMEZONE_NAME = _get_env_timezone_name()
 USER_TZ = ZoneInfo(USER_TIMEZONE_NAME)
 USER_SEX = os.environ.get("USER_SEX", "").strip().lower()
 USER_HEIGHT_CM_RAW = os.environ.get("USER_HEIGHT_CM", "").strip()
@@ -394,9 +429,11 @@ def _parse_optional_int(raw: str) -> int | None:
 def _build_user_profile(
     latest_weight_kg: float | None = None,
     latest_waist_in: float | None = None,
+    tz_name: str | None = None,
 ) -> dict[str, Any]:
-    """Build the user's static demographic/anthropometric profile from env vars."""
-    profile: dict[str, Any] = {"timezone": USER_TIMEZONE_NAME}
+    """Build the user's demographic/anthropometric profile from profile timezone + env vars."""
+    resolved_tz_name, resolved_tz = _resolve_tz(tz_name)
+    profile: dict[str, Any] = {"timezone": resolved_tz_name}
 
     if USER_SEX:
         profile["sex"] = USER_SEX
@@ -412,8 +449,9 @@ def _build_user_profile(
 
     birth_year = _parse_optional_int(USER_BIRTH_YEAR_RAW)
     age: int | None = None
-    if birth_year and 1900 <= birth_year <= datetime.now(USER_TZ).year:
-        age = datetime.now(USER_TZ).year - birth_year
+    now_year = datetime.now(resolved_tz).year
+    if birth_year and 1900 <= birth_year <= now_year:
+        age = now_year - birth_year
         profile["birth_year"] = birth_year
         profile["age"] = age
         profile["estimated_max_hr_bpm"] = round(208 - 0.7 * age)
@@ -569,7 +607,7 @@ def _compute_goal_targets(
     elif pace_mode == "by_date" and goals.get("target_date") and latest_weight_lbs and active_target_lbs:
         try:
             tgt_dt = _parse_date(str(goals["target_date"])).date()
-            today_dt = datetime.now(USER_TZ).date()
+            today_dt = datetime.now(_get_user_tz()).date()
             days_left = max(1, (tgt_dt - today_dt).days)
             weeks_remaining = round(days_left / 7.0, 1)
             lbs_to_lose = max(0.0, latest_weight_lbs - active_target_lbs)
@@ -700,9 +738,12 @@ def _compute_rhr_recovery_delta(daily_vitals: dict[str, dict[str, Any]]) -> dict
     }
 
 
-def _derive_cycle_context(checkins: list[dict[str, Any]]) -> dict[str, Any] | None:
+def _derive_cycle_context(
+    checkins: list[dict[str, Any]], tz: str | ZoneInfo | None = None
+) -> dict[str, Any] | None:
     """Derive menstrual cycle day & estimated phase from the latest cycle_day_1=True check-in."""
-    today_dt = datetime.now(USER_TZ).date()
+    _, resolved_tz = _resolve_tz(tz)
+    today_dt = datetime.now(resolved_tz).date()
     day1_dates: list[str] = [
         str(c.get("date"))
         for c in checkins
@@ -810,9 +851,13 @@ def _parse_date(date_str: str) -> datetime:
 
 
 def _default_date_range(
-    start_date: str | None, end_date: str | None, default_days: int = 7
+    start_date: str | None,
+    end_date: str | None,
+    default_days: int = 7,
+    tz: str | ZoneInfo | None = None,
 ) -> tuple[str, str]:
-    today = datetime.now(USER_TZ).date()
+    _, resolved_tz = _resolve_tz(tz)
+    today = datetime.now(resolved_tz).date()
     if not end_date:
         end_dt = today
     else:
@@ -833,25 +878,40 @@ def _next_day_iso(date_str: str) -> str:
     return (_parse_date(date_str).date() + timedelta(days=1)).isoformat()
 
 
-def _utc_bounds_for_local_dates(start_date: str, end_date: str) -> tuple[str, str]:
+def _local_day_bounds_utc(
+    date_str: str, tz: str | ZoneInfo | None = None
+) -> tuple[datetime, datetime]:
+    """Convert a local YYYY-MM-DD date to [local midnight, next local midnight) in UTC."""
+    _, resolved_tz = _resolve_tz(tz)
+    d = _parse_date(date_str).date()
+    next_d = d + timedelta(days=1)
+    start_local = datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=resolved_tz)
+    end_local = datetime(next_d.year, next_d.month, next_d.day, 0, 0, 0, tzinfo=resolved_tz)
+    return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
+
+
+def _utc_bounds_for_local_dates(
+    start_date: str, end_date: str, tz: str | ZoneInfo | None = None
+) -> tuple[str, str]:
     """Convert inclusive local YYYY-MM-DD bounds to [start_utc, end_exclusive_utc) ISO strings."""
-    s = _parse_date(start_date).replace(tzinfo=USER_TZ)
-    e = (_parse_date(end_date) + timedelta(days=1)).replace(tzinfo=USER_TZ)
+    s_utc, _ = _local_day_bounds_utc(start_date, tz=tz)
+    _, e_utc = _local_day_bounds_utc(end_date, tz=tz)
     return (
-        s.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        e.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        s_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        e_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
 
 
-def _iso_to_local_date(ts: str) -> str:
-    """Convert an ISO-8601 timestamp string into a YYYY-MM-DD date in USER_TZ."""
+def _iso_to_local_date(ts: str, tz: str | ZoneInfo | None = None) -> str:
+    """Convert an ISO-8601 timestamp string into a YYYY-MM-DD date in the user's timezone."""
     if not ts:
         return "unknown"
+    _, resolved_tz = _resolve_tz(tz)
     try:
         dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(USER_TZ).date().isoformat()
+        return dt.astimezone(resolved_tz).date().isoformat()
     except ValueError:
         return ts[:10] if len(ts) >= 10 else "unknown"
 
@@ -918,9 +978,11 @@ async def _rollup_data_points(
     start_date: str,
     end_date: str,
     window_size: str = "86400s",
+    tz: str | ZoneInfo | None = None,
 ) -> list[dict[str, Any]]:
     """Query Google Health API v4 dataPoints:rollUp, chunking into <=14-day windows."""
     _validate_data_type(data_type)
+    _, resolved_tz = _resolve_tz(tz)
     token = _get_verified_token()
     url = f"{HEALTH_API_BASE}/users/me/dataTypes/{data_type}/dataPoints:rollUp"
     headers = {
@@ -937,12 +999,12 @@ async def _rollup_data_points(
         while cursor < end_exclusive_dt:
             chunk_end = min(end_exclusive_dt, cursor + timedelta(days=14))
             chunk_start_utc = (
-                datetime(cursor.year, cursor.month, cursor.day, tzinfo=USER_TZ)
+                datetime(cursor.year, cursor.month, cursor.day, tzinfo=resolved_tz)
                 .astimezone(timezone.utc)
                 .strftime("%Y-%m-%dT%H:%M:%SZ")
             )
             chunk_end_utc = (
-                datetime(chunk_end.year, chunk_end.month, chunk_end.day, tzinfo=USER_TZ)
+                datetime(chunk_end.year, chunk_end.month, chunk_end.day, tzinfo=resolved_tz)
                 .astimezone(timezone.utc)
                 .strftime("%Y-%m-%dT%H:%M:%SZ")
             )
@@ -980,12 +1042,34 @@ async def _rollup_data_points(
     return rollups
 
 
-def _format_proto_date(raw: Any) -> str:
+def _format_proto_date(raw: Any, tz: str | ZoneInfo | None = None) -> str:
     if isinstance(raw, dict) and raw.get("year"):
         return f"{int(raw['year']):04d}-{int(raw.get('month', 1)):02d}-{int(raw.get('day', 1)):02d}"
-    if isinstance(raw, str) and len(raw) >= 10:
-        return raw[:10]
+    if isinstance(raw, str):
+        if "T" in raw:
+            return _iso_to_local_date(raw, tz=tz)
+        if len(raw) >= 10:
+            return raw[:10]
     return "unknown"
+
+
+def _parse_ts_to_local(ts: str | None, zone: ZoneInfo) -> datetime:
+    """Parse an optional ISO-8601 timestamp into `zone` (naive timestamps are treated as local `zone`)."""
+    if not ts:
+        return datetime.now(zone)
+    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=zone)
+    return dt.astimezone(zone)
+
+
+def _build_local_interval(start_local: datetime, end_local: datetime) -> dict[str, str]:
+    offset_secs = int((start_local.utcoffset() or timedelta(0)).total_seconds())
+    return {
+        "startTime": start_local.isoformat(timespec="seconds"),
+        "endTime": end_local.isoformat(timespec="seconds"),
+        "utcOffset": f"{offset_secs}s",
+    }
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -998,20 +1082,21 @@ async def get_steps(
     bucketed in the user's local timezone using dataPoints:rollUp to avoid multi-source double-counting.
     Defaults to the last 7 days if dates are omitted.
     """
-    start, end = _default_date_range(start_date, end_date, default_days=7)
-    rollups = await _rollup_data_points("steps", start, end, window_size="86400s")
+    tz_name, zone = await _load_user_tz()
+    start, end = _default_date_range(start_date, end_date, default_days=7, tz=zone)
+    rollups = await _rollup_data_points("steps", start, end, window_size="86400s", tz=zone)
 
     daily_totals: dict[str, int] = defaultdict(int)
     for rp in rollups:
         ts = rp.get("startTime") or rp.get("range", {}).get("startTime") or ""
-        day = _iso_to_local_date(ts) if ts else "unknown"
+        day = _iso_to_local_date(ts, tz=zone) if ts else "unknown"
         steps_obj = rp.get("steps") or {}
         count = steps_obj.get("countSum") or steps_obj.get("count") or 0
         daily_totals[day] += int(count)
 
     ordered = dict(sorted(daily_totals.items()))
     return {
-        "timezone": USER_TIMEZONE_NAME,
+        "timezone": tz_name,
         "start_date": start,
         "end_date": end,
         "total_steps": sum(ordered.values()),
@@ -1027,22 +1112,37 @@ async def get_sleep(
     end_date: str | None = None,
 ) -> dict[str, Any]:
     """
-    Get sleep sessions (duration, stages, wake times) for a date range (YYYY-MM-DD).
-    Defaults to the last 7 days if dates are omitted.
+    Get sleep sessions (duration, stages, wake times) for a date range (YYYY-MM-DD),
+    attributed to local wake-up date. Defaults to the last 7 days if dates are omitted.
     """
-    start, end = _default_date_range(start_date, end_date, default_days=7)
-    end_exclusive = _next_day_iso(end)
+    tz_name, zone = await _load_user_tz()
+    start, end = _default_date_range(start_date, end_date, default_days=7, tz=zone)
+    start_utc, end_utc = _utc_bounds_for_local_dates(start, end, tz=zone)
     filter_expr = (
-        f'sleep.interval.civil_end_time >= "{start}T00:00:00" '
-        f'AND sleep.interval.civil_end_time < "{end_exclusive}T00:00:00"'
+        f'sleep.interval.end_time >= "{start_utc}" '
+        f'AND sleep.interval.end_time < "{end_utc}"'
     )
 
     points = await _fetch_data_points("sleep", filter_expr=filter_expr, page_size=200)
+    sessions: list[dict[str, Any]] = []
+    for pt in points:
+        sl = pt.get("sleep") or {}
+        interval = sl.get("interval") or {}
+        civil_end = (interval.get("civilEndTime") or {}).get("date")
+        end_ts = interval.get("endTime") or ""
+        wake_date = (
+            _format_proto_date(civil_end, tz=zone)
+            if civil_end
+            else _iso_to_local_date(end_ts, tz=zone)
+        )
+        sessions.append({**pt, "wake_date": wake_date})
+
     return {
+        "timezone": tz_name,
         "start_date": start,
         "end_date": end,
-        "session_count": len(points),
-        "sessions": points,
+        "session_count": len(sessions),
+        "sessions": sessions,
     }
 
 
@@ -1056,8 +1156,9 @@ async def get_heart_rate(
     Get heart rate summary (min, max, average BPM per day) for a date range (YYYY-MM-DD).
     Defaults to the last 3 days. Set include_samples=True to include up to 200 raw samples.
     """
-    start, end = _default_date_range(start_date, end_date, default_days=3)
-    start_utc, end_utc = _utc_bounds_for_local_dates(start, end)
+    tz_name, zone = await _load_user_tz()
+    start, end = _default_date_range(start_date, end_date, default_days=3, tz=zone)
+    start_utc, end_utc = _utc_bounds_for_local_dates(start, end, tz=zone)
     filter_expr = (
         f'heart_rate.sample_time.physical_time >= "{start_utc}" '
         f'AND heart_rate.sample_time.physical_time < "{end_utc}"'
@@ -1072,7 +1173,7 @@ async def get_heart_rate(
         hr = pt.get("heartRate", {})
         sample_time = hr.get("sampleTime", {})
         ts = sample_time.get("physicalTime") or ""
-        day = _iso_to_local_date(ts) if ts else _format_proto_date(sample_time.get("civilTime", {}).get("date"))
+        day = _iso_to_local_date(ts, tz=zone) if ts else _format_proto_date(sample_time.get("civilTime", {}).get("date"), tz=zone)
         bpm = hr.get("beatsPerMinute")
         if bpm is not None:
             by_day[day].append(float(bpm))
@@ -1087,7 +1188,7 @@ async def get_heart_rate(
         }
 
     result: dict[str, Any] = {
-        "timezone": USER_TIMEZONE_NAME,
+        "timezone": tz_name,
         "start_date": start,
         "end_date": end,
         "daily_summary": daily_summary,
@@ -1107,7 +1208,8 @@ async def get_daily_hrv(
     Get daily Heart Rate Variability (HRV) records for a date range (YYYY-MM-DD).
     Defaults to the last 14 days.
     """
-    start, end = _default_date_range(start_date, end_date, default_days=14)
+    tz_name, zone = await _load_user_tz()
+    start, end = _default_date_range(start_date, end_date, default_days=14, tz=zone)
     end_exclusive = _next_day_iso(end)
     filter_expr = (
         f'daily_heart_rate_variability.date >= "{start}" '
@@ -1118,6 +1220,7 @@ async def get_daily_hrv(
         "daily-heart-rate-variability", filter_expr=filter_expr, page_size=200
     )
     return {
+        "timezone": tz_name,
         "start_date": start,
         "end_date": end,
         "record_count": len(points),
@@ -1134,7 +1237,8 @@ async def get_exercises(
     Get recorded workouts / exercise sessions for a date range (YYYY-MM-DD).
     Defaults to the last 14 days.
     """
-    start, end = _default_date_range(start_date, end_date, default_days=14)
+    tz_name, zone = await _load_user_tz()
+    start, end = _default_date_range(start_date, end_date, default_days=14, tz=zone)
     end_exclusive = _next_day_iso(end)
     filter_expr = (
         f'exercise.interval.civil_start_time >= "{start}T00:00:00" '
@@ -1145,6 +1249,7 @@ async def get_exercises(
         "exercise", filter_expr=filter_expr, page_size=200
     )
     return {
+        "timezone": tz_name,
         "start_date": start,
         "end_date": end,
         "workout_count": len(points),
@@ -1191,7 +1296,8 @@ async def get_meals(
     Get logged meals / nutrition entries from Google Health for a date range (YYYY-MM-DD).
     Defaults to today and yesterday (last 2 days) if dates are omitted.
     """
-    start, end = _default_date_range(start_date, end_date, default_days=2)
+    tz_name, zone = await _load_user_tz()
+    start, end = _default_date_range(start_date, end_date, default_days=2, tz=zone)
     end_exclusive = _next_day_iso(end)
     filter_expr = (
         f'nutrition_log.interval.civil_start_time >= "{start}T00:00:00" '
@@ -1202,6 +1308,7 @@ async def get_meals(
         "nutrition-log", filter_expr=filter_expr, page_size=200
     )
     return {
+        "timezone": tz_name,
         "start_date": start,
         "end_date": end,
         "meal_count": len(points),
@@ -1240,21 +1347,12 @@ async def log_meal(
     if normalized_meal_type not in valid_meal_types:
         normalized_meal_type = "ANY_TIME"
 
-    if eaten_at:
-        start_dt = datetime.fromisoformat(eaten_at.replace("Z", "+00:00"))
-        if start_dt.tzinfo is None:
-            start_dt = start_dt.replace(tzinfo=timezone.utc)
-        start_dt = start_dt.astimezone(timezone.utc)
-    else:
-        start_dt = datetime.now(timezone.utc)
-
-    end_dt = start_dt + timedelta(minutes=15)
+    _, zone = await _load_user_tz()
+    start_local = _parse_ts_to_local(eaten_at, zone)
+    end_local = start_local + timedelta(minutes=15)
 
     nutrition_log: dict[str, Any] = {
-        "interval": {
-            "startTime": start_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "endTime": end_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        },
+        "interval": _build_local_interval(start_local, end_local),
         "foodDisplayName": food_name.strip(),
         "mealType": normalized_meal_type,
         "energy": {"kcal": round(float(calories_kcal), 1)},
@@ -1300,21 +1398,12 @@ async def log_water(
         milliliters: Volume of water consumed in milliliters (e.g., 500 for 500ml, ~250 for 1 cup).
         logged_at: Optional ISO-8601 UTC timestamp. Defaults to now.
     """
-    if logged_at:
-        start_dt = datetime.fromisoformat(logged_at.replace("Z", "+00:00"))
-        if start_dt.tzinfo is None:
-            start_dt = start_dt.replace(tzinfo=timezone.utc)
-        start_dt = start_dt.astimezone(timezone.utc)
-    else:
-        start_dt = datetime.now(timezone.utc)
-
-    end_dt = start_dt + timedelta(seconds=1)
+    _, zone = await _load_user_tz()
+    start_local = _parse_ts_to_local(logged_at, zone)
+    end_local = start_local + timedelta(seconds=1)
     body = {
         "hydrationLog": {
-            "interval": {
-                "startTime": start_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "endTime": end_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            },
+            "interval": _build_local_interval(start_local, end_local),
             "amountConsumed": {
                 "milliliters": round(float(milliliters), 1),
             },
@@ -1336,7 +1425,8 @@ async def get_hydration(
     Get logged water / hydration intake from Google Health for a date range (YYYY-MM-DD).
     Defaults to today and yesterday (last 2 days). Returns daily totals in mL and fl oz.
     """
-    start, end = _default_date_range(start_date, end_date, default_days=2)
+    tz_name, zone = await _load_user_tz()
+    start, end = _default_date_range(start_date, end_date, default_days=2, tz=zone)
     end_exclusive = _next_day_iso(end)
     filter_expr = (
         f'hydration_log.interval.civil_start_time >= "{start}T00:00:00" '
@@ -1353,7 +1443,7 @@ async def get_hydration(
         hl = pt.get("hydrationLog", {})
         interval = hl.get("interval", {})
         civil_date = interval.get("civilStartTime", {}).get("date")
-        day = _format_proto_date(civil_date or interval.get("startTime"))
+        day = _format_proto_date(civil_date or interval.get("startTime"), tz=zone)
         ml = float(hl.get("amountConsumed", {}).get("milliliters") or 0)
         if ml > 0:
             daily_ml[day] += ml
@@ -1377,6 +1467,7 @@ async def get_hydration(
     }
     total_ml = round(sum(daily_ml.values()), 1)
     return {
+        "timezone": tz_name,
         "start_date": start,
         "end_date": end,
         "total_milliliters": total_ml,
@@ -1397,7 +1488,8 @@ async def get_recovery_vitals(
     Resting Heart Rate (bpm), Respiratory Rate (breaths/min), SpO2 (%), and HRV (RMSSD ms).
     Defaults to the last 14 days.
     """
-    start, end = _default_date_range(start_date, end_date, default_days=14)
+    tz_name, zone = await _load_user_tz()
+    start, end = _default_date_range(start_date, end_date, default_days=14, tz=zone)
     end_exclusive = _next_day_iso(end)
 
     async def _safe_daily(dt: str) -> list[dict[str, Any]]:
@@ -1457,6 +1549,7 @@ async def get_recovery_vitals(
 
     ordered = dict(sorted(by_day.items()))
     return {
+        "timezone": tz_name,
         "start_date": start,
         "end_date": end,
         "days_with_data": len(ordered),
@@ -1474,8 +1567,9 @@ async def get_daily_energy(
     Active Zone Minutes (AZM), and Active Minutes for a date range (YYYY-MM-DD).
     Defaults to the last 7 days.
     """
-    start, end = _default_date_range(start_date, end_date, default_days=7)
-    start_utc, end_utc = _utc_bounds_for_local_dates(start, end)
+    tz_name, zone = await _load_user_tz()
+    start, end = _default_date_range(start_date, end_date, default_days=7, tz=zone)
+    start_utc, end_utc = _utc_bounds_for_local_dates(start, end, tz=zone)
 
     async def _safe_azm() -> list[dict[str, Any]]:
         flt = (
@@ -1504,7 +1598,7 @@ async def get_daily_energy(
             return []
 
     cal_rollups, azm_pts, active_pts = await asyncio.gather(
-        _rollup_data_points("total-calories", start, end, window_size="86400s"),
+        _rollup_data_points("total-calories", start, end, window_size="86400s", tz=zone),
         _safe_azm(),
         _safe_active(),
     )
@@ -1515,7 +1609,7 @@ async def get_daily_energy(
 
     for rp in cal_rollups:
         ts = rp.get("startTime") or rp.get("range", {}).get("startTime") or ""
-        day = _iso_to_local_date(ts)
+        day = _iso_to_local_date(ts, tz=zone)
         tc = rp.get("totalCalories", {})
         kcal = float(tc.get("kcalSum") or tc.get("kcal") or 0)
         by_day[day]["tdee_kcal"] = round(by_day[day]["tdee_kcal"] + kcal, 1)
@@ -1523,20 +1617,20 @@ async def get_daily_energy(
     for pt in azm_pts:
         obj = pt.get("activeZoneMinutes", {})
         ts = obj.get("interval", {}).get("startTime") or ""
-        day = _iso_to_local_date(ts)
+        day = _iso_to_local_date(ts, tz=zone)
         mins = int(obj.get("activeZoneMinutes") or obj.get("minutes") or 0)
         by_day[day]["active_zone_minutes"] += mins
 
     for pt in active_pts:
         obj = pt.get("activeMinutes", {})
         ts = obj.get("interval", {}).get("startTime") or ""
-        day = _iso_to_local_date(ts)
+        day = _iso_to_local_date(ts, tz=zone)
         mins = int(obj.get("minutes") or 0)
         by_day[day]["active_minutes"] += mins
 
     ordered = dict(sorted(by_day.items()))
     return {
-        "timezone": USER_TIMEZONE_NAME,
+        "timezone": tz_name,
         "start_date": start,
         "end_date": end,
         "daily_energy": ordered,
@@ -1552,8 +1646,9 @@ async def get_body_composition(
     Get weight (lbs and kg) and body fat percentage records from Google Health.
     Defaults to the last 30 days.
     """
-    start, end = _default_date_range(start_date, end_date, default_days=30)
-    start_utc, end_utc = _utc_bounds_for_local_dates(start, end)
+    tz_name, zone = await _load_user_tz()
+    start, end = _default_date_range(start_date, end_date, default_days=30, tz=zone)
+    start_utc, end_utc = _utc_bounds_for_local_dates(start, end, tz=zone)
 
     weight_flt = (
         f'weight.sample_time.physical_time >= "{start_utc}" '
@@ -1585,7 +1680,7 @@ async def get_body_composition(
             ts = w.get("sampleTime", {}).get("physicalTime") or ""
             weights.append(
                 {
-                    "date": _iso_to_local_date(ts) if ts else "unknown",
+                    "date": _iso_to_local_date(ts, tz=zone) if ts else "unknown",
                     "timestamp": ts,
                     "weight_lbs": round(kg * 2.20462262, 2),
                     "weight_kg": round(kg, 2),
@@ -1601,7 +1696,7 @@ async def get_body_composition(
         if pct is not None:
             body_fat.append(
                 {
-                    "date": _iso_to_local_date(ts) if ts else "unknown",
+                    "date": _iso_to_local_date(ts, tz=zone) if ts else "unknown",
                     "timestamp": ts,
                     "body_fat_pct": round(float(pct), 2),
                 }
@@ -1618,7 +1713,8 @@ async def get_body_composition(
     goals, _ = await _load_user_goals()
     computed_targets = _compute_goal_targets(goals, latest_weight_kg=latest_weight_kg)
     return {
-        "user_profile": _build_user_profile(latest_weight_kg=latest_weight_kg),
+        "timezone": tz_name,
+        "user_profile": _build_user_profile(latest_weight_kg=latest_weight_kg, tz_name=tz_name),
         "goals": _compact_goals_summary(goals, computed_targets),
         "start_date": start,
         "end_date": end,
@@ -1642,10 +1738,11 @@ async def get_user_profile() -> dict[str, Any]:
     and computed physiological targets (athletic recomp band, WHtR target, pace, protein floor).
     """
     _get_verified_token()
+    tz_name, _ = await _load_user_tz()
     goals, source = await _load_user_goals()
     computed = _compute_goal_targets(goals)
     return {
-        "physiology": _build_user_profile(),
+        "physiology": _build_user_profile(tz_name=tz_name),
         "goals": goals,
         "goals_source": source,
         "computed_targets": computed,
@@ -1720,9 +1817,10 @@ async def update_user_goals(
     if clear_target_date:
         after["target_date"] = None
     elif target_date is not None:
+        _, zone = await _load_user_tz()
         td = target_date.strip()
         parsed_dt = _parse_date(td).date()
-        if parsed_dt <= datetime.now(USER_TZ).date():
+        if parsed_dt <= datetime.now(zone).date():
             raise ValueError("target_date must be a future date (YYYY-MM-DD).")
         after["target_date"] = parsed_dt.isoformat()
 
@@ -1802,8 +1900,9 @@ async def get_daily_cut_summary(
     exact net caloric deficit, hydration, weight, and recovery vitals (RHR, resp rate, SpO2, HRV).
     Defaults to the last 7 days (max 14).
     """
+    tz_name, zone = await _load_user_tz()
     clamped_days = max(1, min(int(days), 14))
-    start, end = _default_date_range(None, None, default_days=clamped_days)
+    start, end = _default_date_range(None, None, default_days=clamped_days, tz=zone)
 
     energy_fn = getattr(get_daily_energy, "fn", get_daily_energy)
     meals_fn = getattr(get_meals, "fn", get_meals)
@@ -1813,8 +1912,8 @@ async def get_daily_cut_summary(
     checkins_fn = getattr(get_daily_checkins, "fn", get_daily_checkins)
 
     sleep_fn = getattr(get_sleep, "fn", get_sleep)
-    start_28d, _ = _default_date_range(None, None, default_days=28)
-    start_45d, _ = _default_date_range(None, None, default_days=45)
+    start_28d, _ = _default_date_range(None, None, default_days=28, tz=zone)
+    start_45d, _ = _default_date_range(None, None, default_days=45, tz=zone)
 
     async def _safe_checkins() -> dict[str, Any]:
         try:
@@ -1885,7 +1984,8 @@ async def get_daily_cut_summary(
         nl = pt.get("nutritionLog", {})
         interval = nl.get("interval", {})
         day = _format_proto_date(
-            interval.get("civilStartTime", {}).get("date") or interval.get("startTime")
+            interval.get("civilStartTime", {}).get("date") or interval.get("startTime"),
+            tz=zone,
         )
         food_key = str(nl.get("foodDisplayName") or nl.get("food") or "").strip().lower()
         kcal_val = float(nl.get("energy", {}).get("kcal") or 0)
@@ -1959,7 +2059,7 @@ async def get_daily_cut_summary(
         if latest_waist_in is None and c.get("waist_in") is not None:
             latest_waist_in = float(c["waist_in"])
 
-    today_local = datetime.now(USER_TZ).date().isoformat()
+    today_local = datetime.now(zone).date().isoformat()
     complete_days: list[dict[str, Any]] = []
     for day, d in by_day.items():
         intake = float(d.get("intake_kcal") or 0)
@@ -1983,7 +2083,7 @@ async def get_daily_cut_summary(
     # Derived Tier A/B signals (~120 tokens, zero new logging)
     ewma_w = _compute_ewma_weight(body_res.get("weights", []))
     rhr_delta = _compute_rhr_recovery_delta(recovery_res.get("daily_vitals", {}))
-    cycle_ctx = _derive_cycle_context(all_checkins)
+    cycle_ctx = _derive_cycle_context(all_checkins, tz=zone)
 
     # 7D sleep debt vs 7.5h target
     sleep_by_day: dict[str, float] = defaultdict(float)
@@ -2004,7 +2104,7 @@ async def get_daily_cut_summary(
                         pass
         if dur_ms > 0:
             end_ts = sl.get("interval", {}).get("endTime") or ""
-            s_day = _iso_to_local_date(end_ts) if end_ts else "unknown"
+            s_day = _iso_to_local_date(end_ts, tz=zone) if end_ts else "unknown"
             sleep_by_day[s_day] += dur_ms / 3600.0
     sleep_debt_hrs = (
         round(sum(max(0.0, 7.5 - h) for h in sleep_by_day.values()), 1)
@@ -2071,10 +2171,11 @@ async def get_daily_cut_summary(
     }
 
     return {
-        "timezone": USER_TIMEZONE_NAME,
+        "timezone": tz_name,
         "user_profile": _build_user_profile(
             latest_weight_kg=body_res.get("latest_weight_kg"),
             latest_waist_in=latest_waist_in,
+            tz_name=tz_name,
         ),
         "goals": _compact_goals_summary(goals, computed_targets),
         "streaks": streaks_compact,
@@ -2151,21 +2252,16 @@ async def log_strength_sets(
     else:
         raise ValueError("sets must be a positive integer or a non-empty list of set objects.")
 
-    if logged_at:
-        dt = datetime.fromisoformat(logged_at.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        dt = dt.astimezone(timezone.utc)
-    else:
-        dt = datetime.now(timezone.utc)
+    _, zone = await _load_user_tz()
+    local_dt = _parse_ts_to_local(logged_at, zone)
 
     total_reps = sum(s["reps"] for s in normalized_sets)
     total_volume = round(sum(s["reps"] * s["weight_lbs"] for s in normalized_sets), 1)
     top_weight = max((s["weight_lbs"] for s in normalized_sets), default=0.0)
 
     doc: dict[str, Any] = {
-        "date": dt.astimezone(USER_TZ).date().isoformat(),
-        "logged_at": dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "date": local_dt.date().isoformat(),
+        "logged_at": local_dt.isoformat(timespec="seconds"),
         "exercise": exercise_clean,
         "exercise_key": exercise_clean.lower(),
         "sets": normalized_sets,
@@ -2198,7 +2294,8 @@ async def get_strength_logs(
     Defaults to the last 14 days. Optionally filter by exercise substring (case-insensitive).
     """
     _get_verified_token()
-    start, end = _default_date_range(start_date, end_date, default_days=14)
+    tz_name, zone = await _load_user_tz()
+    start, end = _default_date_range(start_date, end_date, default_days=14, tz=zone)
     clamped_limit = max(1, min(int(limit), 200))
 
     db = _get_firestore_client()
@@ -2250,6 +2347,7 @@ async def get_strength_logs(
                 agg["top_e1rm_lbs"] = max(agg["top_e1rm_lbs"], e1rm)
 
     return {
+        "timezone": tz_name,
         "start_date": start,
         "end_date": end,
         "log_count": len(entries),
@@ -2308,17 +2406,12 @@ async def log_mindfulness_session(
     if duration_minutes <= 0 or duration_minutes > 480:
         raise ValueError("duration_minutes must be between 0 and 480.")
 
-    if logged_at:
-        dt = datetime.fromisoformat(logged_at.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        dt = dt.astimezone(timezone.utc)
-    else:
-        dt = datetime.now(timezone.utc)
+    _, zone = await _load_user_tz()
+    local_dt = _parse_ts_to_local(logged_at, zone)
 
     doc: dict[str, Any] = {
-        "date": dt.astimezone(USER_TZ).date().isoformat(),
-        "logged_at": dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "date": local_dt.date().isoformat(),
+        "logged_at": local_dt.isoformat(timespec="seconds"),
         "duration_minutes": round(float(duration_minutes), 1),
         "session_type": session_type.strip().upper() or "MEDITATION",
         "source": source.strip() or "Mindfulness",
@@ -2354,7 +2447,8 @@ async def get_mindfulness_logs(
     Defaults to the last 14 days.
     """
     _get_verified_token()
-    start, end = _default_date_range(start_date, end_date, default_days=14)
+    tz_name, zone = await _load_user_tz()
+    start, end = _default_date_range(start_date, end_date, default_days=14, tz=zone)
     clamped_limit = max(1, min(int(limit), 200))
 
     db = _get_firestore_client()
@@ -2379,6 +2473,7 @@ async def get_mindfulness_logs(
     ]
 
     return {
+        "timezone": tz_name,
         "start_date": start,
         "end_date": end,
         "session_count": len(sessions),
@@ -2495,11 +2590,13 @@ async def log_daily_checkin(
         notes: Optional short note.
     """
     _get_verified_token()
-    day = _parse_date(date).date().isoformat() if date else datetime.now(USER_TZ).date().isoformat()
+    _, zone = await _load_user_tz()
+    now_local = datetime.now(zone)
+    day = _parse_date(date).date().isoformat() if date else now_local.date().isoformat()
 
     doc: dict[str, Any] = {
         "date": day,
-        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updated_at": now_local.isoformat(timespec="seconds"),
     }
     if soreness is not None:
         doc["soreness"] = round(float(soreness), 1)
@@ -2560,7 +2657,8 @@ async def get_daily_checkins(
     from Firestore (`daily_checkins`). Defaults to the last 30 days.
     """
     _get_verified_token()
-    start, end = _default_date_range(start_date, end_date, default_days=30)
+    tz_name, zone = await _load_user_tz()
+    start, end = _default_date_range(start_date, end_date, default_days=30, tz=zone)
     clamped_limit = max(1, min(int(limit), 100))
 
     db = _get_firestore_client()
@@ -2582,11 +2680,11 @@ async def get_daily_checkins(
 
     waist_entries = [i for i in items if i.get("waist_in") is not None]
     return {
-        "timezone": USER_TIMEZONE_NAME,
+        "timezone": tz_name,
         "start_date": start,
         "end_date": end,
         "checkin_count": len(items),
-        "cycle_context": _derive_cycle_context(items),
+        "cycle_context": _derive_cycle_context(items, tz=zone),
         "latest_waist_in": waist_entries[0]["waist_in"] if waist_entries else None,
         "checkins": items,
     }
@@ -2687,9 +2785,12 @@ def _parse_llu_timestamp(raw: str | None, default_tz: Any = timezone.utc) -> dat
         return None
 
 
-def _compute_glucose_day_stats(points_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _compute_glucose_day_stats(
+    points_map: dict[str, dict[str, Any]], tz: str | ZoneInfo | None = None
+) -> dict[str, Any]:
     if not points_map:
         return {}
+    _, resolved_tz = _resolve_tz(tz)
     ordered_keys = sorted(points_map.keys())
     valid_keys = [k for k in ordered_keys if points_map[k].get("mg_dl") is not None]
     if not valid_keys:
@@ -2714,7 +2815,7 @@ def _compute_glucose_day_stats(points_map: dict[str, dict[str, Any]]) -> dict[st
             dt_obj = datetime.fromisoformat(k.replace("Z", "+00:00"))
             if dt_obj.tzinfo is None:
                 dt_obj = dt_obj.replace(tzinfo=timezone.utc)
-            dt_local = dt_obj.astimezone(USER_TZ)
+            dt_local = dt_obj.astimezone(resolved_tz)
             if 4 <= dt_local.hour < 7:
                 fasting_vals.append(float(points_map[k]["mg_dl"]))
         except Exception:
@@ -2871,6 +2972,7 @@ async def _llu_sync_latest(force_login: bool = False) -> dict[str, Any]:
         if isinstance(latest_gm, dict) and latest_gm.get("ValueInMgPerDl") is not None:
             raw_points.append(latest_gm)
 
+        _, zone = await _load_user_tz()
         by_day: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
         for pt in raw_points:
             mg = pt.get("ValueInMgPerDl")
@@ -2879,11 +2981,11 @@ async def _llu_sync_latest(force_login: bool = False) -> dict[str, Any]:
             if pt.get("FactoryTimestamp"):
                 dt_utc = _parse_llu_timestamp(pt.get("FactoryTimestamp"), default_tz=timezone.utc)
             else:
-                dt_utc = _parse_llu_timestamp(pt.get("Timestamp"), default_tz=USER_TZ)
+                dt_utc = _parse_llu_timestamp(pt.get("Timestamp"), default_tz=zone)
             if not dt_utc:
                 continue
             ts_key = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-            local_day = dt_utc.astimezone(USER_TZ).date().isoformat()
+            local_day = dt_utc.astimezone(zone).date().isoformat()
             trend = pt.get("TrendArrow")
             by_day[local_day][ts_key] = {
                 "mg_dl": round(float(mg), 1),
@@ -2898,7 +3000,7 @@ async def _llu_sync_latest(force_login: bool = False) -> dict[str, Any]:
             existing_snap = await doc_ref.get()
             existing_pts = (existing_snap.to_dict() or {}).get("points") or {} if existing_snap.exists else {}
             merged_pts = {**existing_pts, **new_pts}
-            stats = _compute_glucose_day_stats(merged_pts)
+            stats = _compute_glucose_day_stats(merged_pts, tz=zone)
             doc_payload = {
                 "date": local_day,
                 "source": "librelinkup",
@@ -2956,7 +3058,8 @@ async def get_glucose(
     Defaults to the last 7 days (max 30).
     """
     _get_verified_token()
-    start, end = _default_date_range(start_date, end_date, default_days=7)
+    tz_name, zone = await _load_user_tz()
+    start, end = _default_date_range(start_date, end_date, default_days=7, tz=zone)
 
     # Best-effort live freshness sync if configured
     sync_status: str | None = None
@@ -3027,7 +3130,7 @@ async def get_glucose(
 
     if not all_points:
         return {
-            "timezone": USER_TIMEZONE_NAME,
+            "timezone": tz_name,
             "start_date": start,
             "end_date": end,
             "sync_status": sync_status,
@@ -3090,7 +3193,7 @@ async def get_glucose(
                     food_name = str(nl.get("foodDisplayName") or nl.get("food") or "Meal")
                     food_key = food_name.strip().lower()
                     kcal_val = float(nl.get("energy", {}).get("kcal") or 0)
-                    m_day = m_dt.astimezone(USER_TZ).date().isoformat()
+                    m_day = m_dt.astimezone(zone).date().isoformat()
                     start_min = m_dt.strftime("%Y-%m-%dT%H:%M")
                     sig = (m_day, food_key, round(kcal_val), start_min)
                     if food_key and sig in seen_spike_meals:
@@ -3106,7 +3209,7 @@ async def get_glucose(
                     delta_mg = round(peak_mg - pre_mg, 1)
                     meal_spikes.append(
                         {
-                            "meal_time": m_dt.astimezone(USER_TZ).strftime("%Y-%m-%d %H:%M"),
+                            "meal_time": m_dt.astimezone(zone).strftime("%Y-%m-%d %H:%M"),
                             "food": food_name,
                             "kcal": round(kcal_val, 1),
                             "carbs_g": round(float(nl.get("totalCarbohydrate", {}).get("grams") or 0), 1),
@@ -3126,7 +3229,7 @@ async def get_glucose(
             logger.warning("get_glucose meal_spikes lookup failed: %s", exc)
 
     return {
-        "timezone": USER_TIMEZONE_NAME,
+        "timezone": tz_name,
         "start_date": start,
         "end_date": end,
         "sync_status": sync_status,
@@ -3136,7 +3239,7 @@ async def get_glucose(
             "mmol_l": _mg_to_mmol(last_mg),
             "trend_arrow": arrow,
             "trend_label": trend_label,
-            "timestamp": last_dt.astimezone(USER_TZ).strftime("%Y-%m-%d %H:%M"),
+            "timestamp": last_dt.astimezone(zone).strftime("%Y-%m-%d %H:%M"),
             "age_minutes": age_min,
             "sensor_days_left": sensor_days_left,
         },
@@ -3186,6 +3289,7 @@ async def log_supplement_or_med(
     if not items or not isinstance(items, list):
         raise ValueError("items must be a non-empty list of supplement/medication objects.")
 
+    _, zone = await _load_user_tz()
     if taken_at:
         raw_taken = taken_at.strip()
         time_match = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", raw_taken)
@@ -3193,7 +3297,7 @@ async def log_supplement_or_med(
             hour = int(time_match.group(1))
             minute = int(time_match.group(2))
             second = int(time_match.group(3) or 0)
-            base_date = _parse_date(date).date() if date else datetime.now(USER_TZ).date()
+            base_date = _parse_date(date).date() if date else datetime.now(zone).date()
             local_dt = datetime(
                 base_date.year,
                 base_date.month,
@@ -3201,17 +3305,15 @@ async def log_supplement_or_med(
                 hour,
                 minute,
                 second,
-                tzinfo=USER_TZ,
+                tzinfo=zone,
             )
-            dt = local_dt.astimezone(timezone.utc)
         else:
-            dt = datetime.fromisoformat(raw_taken.replace("Z", "+00:00"))
-            dt = dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            local_dt = _parse_ts_to_local(raw_taken, zone)
     else:
-        dt = datetime.now(timezone.utc)
+        local_dt = datetime.now(zone)
 
-    day = _parse_date(date).date().isoformat() if date else dt.astimezone(USER_TZ).date().isoformat()
-    taken_iso = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    day = _parse_date(date).date().isoformat() if date else local_dt.date().isoformat()
+    taken_iso = local_dt.isoformat(timespec="seconds")
 
     db = _get_firestore_client()
     logged: list[dict[str, Any]] = []
@@ -3266,7 +3368,8 @@ async def get_supplement_med_logs(
     Defaults to the last 14 days.
     """
     _get_verified_token()
-    start, end = _default_date_range(start_date, end_date, default_days=14)
+    tz_name, zone = await _load_user_tz()
+    start, end = _default_date_range(start_date, end_date, default_days=14, tz=zone)
     clamped_limit = max(1, min(int(limit), 200))
     cat_filter = category.strip().lower() if category else None
 
@@ -3291,7 +3394,7 @@ async def get_supplement_med_logs(
         adherence[str(e.get("name", "Unknown"))] += 1
 
     return {
-        "timezone": USER_TIMEZONE_NAME,
+        "timezone": tz_name,
         "start_date": start,
         "end_date": end,
         "log_count": len(entries),
@@ -3321,10 +3424,11 @@ async def delete_supplement_med_log(log_id: str) -> dict[str, Any]:
 # ============================================================================
 
 
-def _default_streaks_doc() -> dict[str, Any]:
-    today_iso = datetime.now(USER_TZ).date().isoformat()
+def _default_streaks_doc(tz: str | ZoneInfo | None = None) -> dict[str, Any]:
+    tz_name, resolved_tz = _resolve_tz(tz)
+    today_iso = datetime.now(resolved_tz).date().isoformat()
     return {
-        "timezone": USER_TIMEZONE_NAME,
+        "timezone": tz_name,
         "updated_at": None,
         "updated_by": "default",
         "cycle_rules": {
@@ -3868,8 +3972,9 @@ async def _evaluate_and_sync_streaks(
     include_google_health: bool = True,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Run delta catch-up evaluation up to yesterday + compute live today overlay."""
+    tz_name, zone = await _load_user_tz()
     doc = await _load_streaks_doc(force_refresh=True)
-    today_dt = datetime.now(USER_TZ).date()
+    today_dt = datetime.now(zone).date()
     today_iso = today_dt.isoformat()
     yesterday_iso = (today_dt - timedelta(days=1)).isoformat()
     start_14d = (today_dt - timedelta(days=14)).isoformat()
@@ -3944,7 +4049,8 @@ async def _evaluate_and_sync_streaks(
                     nl = pt.get("nutritionLog", {})
                     interval = nl.get("interval", {})
                     day = _format_proto_date(
-                        interval.get("civilStartTime", {}).get("date") or interval.get("startTime")
+                        interval.get("civilStartTime", {}).get("date") or interval.get("startTime"),
+                        tz=zone,
                     )
                     food_key = str(nl.get("foodDisplayName") or nl.get("food") or "").strip().lower()
                     kcal_val = float(nl.get("energy", {}).get("kcal") or 0)
@@ -4122,6 +4228,7 @@ async def get_streaks(include_history: bool = False) -> dict[str, Any]:
     level-up proposals (e.g., 6,000 -> 7,000 steps after 12/14 rolling days).
     """
     _get_verified_token()
+    tz_name, _ = await _load_user_tz()
     doc, today_overlay = await _evaluate_and_sync_streaks(include_google_health=True)
     tracks_out: dict[str, Any] = {}
     for m, tr in (doc.get("tracks") or {}).items():
@@ -4129,7 +4236,7 @@ async def get_streaks(include_history: bool = False) -> dict[str, Any]:
         item["today"] = today_overlay.get(m)
         tracks_out[m] = item
     return {
-        "timezone": USER_TIMEZONE_NAME,
+        "timezone": tz_name,
         "cycle_rules": doc.get("cycle_rules"),
         "tracks": tracks_out,
         "updated_at": doc.get("updated_at"),
@@ -4173,8 +4280,9 @@ async def update_streak_rules(
     if act not in VALID_STREAK_ACTIONS:
         raise ValueError(f"action must be one of {VALID_STREAK_ACTIONS}.")
 
+    _, zone = await _load_user_tz()
     doc = await _load_streaks_doc(force_refresh=True)
-    today_dt = datetime.now(USER_TZ).date()
+    today_dt = datetime.now(zone).date()
     today_iso = today_dt.isoformat()
     tomorrow_iso = (today_dt + timedelta(days=1)).isoformat()
 
@@ -4438,6 +4546,8 @@ class FilterOAuthScopesMiddleware:
 
 def _merge_profile_defaults(stored: dict[str, Any]) -> dict[str, Any]:
     merged = dict(stored or {})
+    if "timezone" not in merged:
+        merged["timezone"] = _get_env_timezone_name()
     if "sex" not in merged and os.environ.get("USER_SEX"):
         merged["sex"] = os.environ["USER_SEX"].strip()
     if "birth_year" not in merged and os.environ.get("USER_BIRTH_YEAR"):
@@ -4558,6 +4668,7 @@ async def set_profile(
     sex: str | None = None,
     birth_year: int | None = None,
     height_cm: float | None = None,
+    timezone: str | None = None,
     ffm_lbs: float | None = None,
     ffm_kg: float | None = None,
     ffm_source: str | None = None,
@@ -4566,9 +4677,14 @@ async def set_profile(
 ) -> dict[str, Any]:
     """Set or update profile and reference lean-mass anchor in Firestore (`user_profile/current`)."""
     _get_verified_token()
+    _, zone = await _load_user_tz()
     doc: dict[str, Any] = {
-        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updated_at": datetime.now(zone).isoformat(timespec="seconds"),
     }
+    if timezone is not None:
+        cleaned_tz = timezone.strip()
+        ZoneInfo(cleaned_tz)  # validate IANA timezone
+        doc["timezone"] = cleaned_tz
     if sex is not None:
         doc["sex"] = sex.strip()
     if birth_year is not None:
@@ -4619,10 +4735,12 @@ async def log_body_scan(
 ) -> dict[str, Any]:
     """Log a structured body-composition scan (AFit, DEXA, smart scale) in Firestore (`body_scans`)."""
     _get_verified_token()
-    day = _parse_date(date).date().isoformat() if date else datetime.now(USER_TZ).date().isoformat()
+    _, zone = await _load_user_tz()
+    now_local = datetime.now(zone)
+    day = _parse_date(date).date().isoformat() if date else now_local.date().isoformat()
     doc: dict[str, Any] = {
         "date": day,
-        "logged_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "logged_at": now_local.isoformat(timespec="seconds"),
     }
     if weight_lbs is not None:
         doc["weight_lbs"] = round(float(weight_lbs), 2)
