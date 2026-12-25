@@ -1088,11 +1088,13 @@ def _parse_ts_to_local(ts: str | None, zone: ZoneInfo) -> datetime:
 
 
 def _build_local_interval(start_local: datetime, end_local: datetime) -> dict[str, str]:
-    offset_secs = int((start_local.utcoffset() or timedelta(0)).total_seconds())
+    start_offset_secs = int((start_local.utcoffset() or timedelta(0)).total_seconds())
+    end_offset_secs = int((end_local.utcoffset() or timedelta(0)).total_seconds())
     return {
         "startTime": start_local.isoformat(timespec="seconds"),
         "endTime": end_local.isoformat(timespec="seconds"),
-        "utcOffset": f"{offset_secs}s",
+        "startUtcOffset": f"{start_offset_secs}s",
+        "endUtcOffset": f"{end_offset_secs}s",
     }
 
 

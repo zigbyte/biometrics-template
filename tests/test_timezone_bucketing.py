@@ -179,10 +179,15 @@ def test_dec24_evening_toronto_read_and_write_bucketing(
 
         meal_interval = created_posts[0][1]["nutritionLog"]["interval"]
         assert meal_interval["startTime"] == "2026-12-24T20:30:00-05:00"
-        assert meal_interval["utcOffset"] == "-18000s"
+        assert meal_interval["startUtcOffset"] == "-18000s"
+        assert meal_interval["endUtcOffset"] == "-18000s"
+        assert "utcOffset" not in meal_interval
 
         water_interval = created_posts[1][1]["hydrationLog"]["interval"]
         assert water_interval["startTime"] == "2026-12-24T20:30:00-05:00"
+        assert water_interval["startUtcOffset"] == "-18000s"
+        assert water_interval["endUtcOffset"] == "-18000s"
+        assert "utcOffset" not in water_interval
 
         assert strength_res["entry"]["date"] == "2026-12-24"
         assert strength_res["entry"]["logged_at"] == "2026-12-24T20:30:00-05:00"
