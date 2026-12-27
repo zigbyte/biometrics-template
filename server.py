@@ -321,6 +321,9 @@ BODY_SCANS_COLLECTION = os.environ.get("BODY_SCANS_COLLECTION", "body_scans")
 PROFILE_COLLECTION = os.environ.get("PROFILE_COLLECTION", "user_profile")
 GLUCOSE_COLLECTION = os.environ.get("GLUCOSE_COLLECTION", "glucose_days")
 SUPPLEMENTS_COLLECTION = os.environ.get("SUPPLEMENTS_COLLECTION", "supplement_med_logs")
+BLOOD_PRESSURE_COLLECTION = os.environ.get("BLOOD_PRESSURE_COLLECTION", "blood_pressure_logs")
+VALID_BP_ARMS = ("left", "right")
+VALID_BP_POSTURES = ("seated", "standing", "lying")
 LLU_VERSION = os.environ.get("LLU_VERSION", "4.16.0").strip() or "4.16.0"
 VALID_SUPP_CATEGORIES = ("vitamin", "supplement", "medication")
 VALID_SUPP_TIMINGS = ("morning", "pre_workout", "with_meal", "evening", "as_needed")
@@ -791,7 +794,7 @@ mcp = FastMCP(
         "Personal health bridge to Google Health API v4 and Firestore logs (dates use YYYY-MM-DD). "
         "Routing guide: "
         "(1) Combined daily overview: use get_daily_cut_summary for an all-in-one daily view of TDEE, macros, hydration, weight, sleep, recovery vitals, and check-ins. "
-        "(2) Sleep, heart rate & recovery: get_sleep, get_heart_rate, get_daily_hrv, get_recovery_vitals (RHR, HRV, SpO2, respiratory rate). "
+        "(2) Sleep, heart rate, blood pressure & recovery: get_sleep, get_heart_rate, get_daily_hrv, get_recovery_vitals (RHR, HRV, SpO2, respiratory rate), and blood pressure (log_blood_pressure, get_blood_pressure_logs, delete_blood_pressure_log). "
         "(3) Activity, steps & workouts: get_steps, get_daily_energy (TDEE & active zone minutes), get_exercises, and strength training (log_strength_sets, get_strength_logs, delete_strength_log). "
         "(4) Body & weight: get_body_composition (weight, body fat %) and structured scans (log_body_scan, get_body_scans). "
         "(5) Nutrition, meals & hydration: get_meals, log_meal, delete_meals, get_hydration, log_water, delete_hydration_logs. "
@@ -4835,6 +4838,286 @@ async def get_body_scans(
     scans = [{"id": d.id, **(d.to_dict() or {})} for d in docs]
     scans.sort(key=lambda s: (s.get("date", ""), s.get("logged_at", "")), reverse=True)
     return {"count": min(len(scans), clamped_limit), "scans": scans[:clamped_limit]}
+
+
+# ============================================================================
+# BLOOD PRESSURE LOGS (FIRESTORE: blood_pressure_logs)
+# ============================================================================
+
+
+def _parse_bp_int(
+    raw: Any,
+    field: str,
+    lo: int,
+    hi: int,
+    *,
+    required: bool = True,
+) -> int | None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        if required:
+            raise ValueError(f"{field} is required.")
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{field} must be an integer between {lo} and {hi}.")
+    try:
+        val_float = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} must be an integer between {lo} and {hi}.") from exc
+    if not val_float.is_integer():
+        raise ValueError(f"{field} must be an integer between {lo} and {hi}.")
+    val = int(val_float)
+    if val < lo or val > hi:
+        raise ValueError(f"{field} must be between {lo} and {hi} (got {val}).")
+    return val
+
+
+def _normalize_bp_enum(
+    raw: str | None,
+    field: str,
+    allowed: tuple[str, ...],
+) -> str | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip().lower()
+    if not cleaned:
+        return None
+    if cleaned not in allowed:
+        raise ValueError(f"{field} must be one of {list(allowed)} (got {raw!r}).")
+    return cleaned
+
+
+@mcp.tool(annotations=WRITE_ANNOTATIONS)
+async def log_blood_pressure(
+    readings: dict[str, Any] | list[dict[str, Any]],
+    device: str | None = None,
+    arm: str | None = None,
+    posture: str | None = "seated",
+    session_id: str | None = None,
+    notes: str | None = None,
+) -> dict[str, Any]:
+    """
+    Log one or more structured blood pressure readings into Firestore (`blood_pressure_logs`).
+
+    Args:
+        readings: A single reading dict or a list of reading dicts, each supporting:
+            - systolic_mmhg (required int, 50-260)
+            - diastolic_mmhg (required int, 30-180, must be < systolic_mmhg)
+            - pulse_bpm (optional int, 30-220)
+            - timestamp (optional ISO-8601 string; defaults to now in USER_TIMEZONE)
+            - notes, device, arm, posture, session_id (optional per-reading overrides)
+        device: Default measurement device (e.g., "upper_arm_cuff", "hilo_band").
+        arm: Default arm ("left", "right", or null).
+        posture: Default posture ("seated", "standing", "lying"; defaults to "seated").
+        session_id: Optional grouping ID for back-to-back cuff readings.
+        notes: Optional default notes applied when a reading has no per-reading notes.
+    """
+    _get_verified_token()
+
+    if isinstance(readings, dict):
+        items = [readings]
+    elif isinstance(readings, list) and readings:
+        items = readings
+    else:
+        raise ValueError("readings must be a reading object or a non-empty list of reading objects.")
+
+    if len(items) > 500:
+        raise ValueError("Cannot log more than 500 blood pressure readings in a single call.")
+
+    default_device = device.strip() if isinstance(device, str) and device.strip() else None
+    default_arm = _normalize_bp_enum(arm, "arm", VALID_BP_ARMS)
+    default_posture = _normalize_bp_enum(posture, "posture", VALID_BP_POSTURES)
+    default_session_id = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
+    default_notes = notes.strip() if isinstance(notes, str) and notes.strip() else None
+
+    tz_name, zone = await _load_user_tz()
+    created_at_utc = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    # Validate and prepare all documents before writing any to Firestore
+    docs_to_write: list[dict[str, Any]] = []
+    for idx, raw in enumerate(items):
+        if not isinstance(raw, dict):
+            raise ValueError(f"readings[{idx}] must be an object.")
+        systolic = _parse_bp_int(raw.get("systolic_mmhg"), "systolic_mmhg", 50, 260, required=True)
+        diastolic = _parse_bp_int(raw.get("diastolic_mmhg"), "diastolic_mmhg", 30, 180, required=True)
+        assert systolic is not None and diastolic is not None
+        if diastolic >= systolic:
+            raise ValueError(
+                f"readings[{idx}]: diastolic_mmhg ({diastolic}) must be less than systolic_mmhg ({systolic})."
+            )
+        pulse = _parse_bp_int(raw.get("pulse_bpm"), "pulse_bpm", 30, 220, required=False)
+
+        raw_ts = raw.get("timestamp")
+        ts_str = str(raw_ts).strip() if raw_ts is not None and str(raw_ts).strip() else None
+        local_dt = _parse_ts_to_local(ts_str, zone)
+
+        item_device_raw = raw.get("device")
+        item_device = (
+            str(item_device_raw).strip()
+            if item_device_raw is not None and str(item_device_raw).strip()
+            else default_device
+        )
+        item_arm = (
+            _normalize_bp_enum(raw.get("arm"), "arm", VALID_BP_ARMS)
+            if "arm" in raw and raw.get("arm") is not None
+            else default_arm
+        )
+        item_posture = (
+            _normalize_bp_enum(raw.get("posture"), "posture", VALID_BP_POSTURES)
+            if "posture" in raw and raw.get("posture") is not None
+            else default_posture
+        )
+        item_sid_raw = raw.get("session_id")
+        item_session_id = (
+            str(item_sid_raw).strip()
+            if item_sid_raw is not None and str(item_sid_raw).strip()
+            else default_session_id
+        )
+        item_notes_raw = raw.get("notes")
+        item_notes = (
+            str(item_notes_raw).strip()[:500]
+            if item_notes_raw is not None and str(item_notes_raw).strip()
+            else (default_notes[:500] if default_notes else None)
+        )
+
+        docs_to_write.append(
+            {
+                "timestamp": local_dt.isoformat(timespec="seconds"),
+                "date": local_dt.date().isoformat(),
+                "systolic_mmhg": systolic,
+                "diastolic_mmhg": diastolic,
+                "pulse_bpm": pulse,
+                "device": item_device,
+                "arm": item_arm,
+                "posture": item_posture,
+                "session_id": item_session_id,
+                "notes": item_notes,
+                "created_at": created_at_utc,
+            }
+        )
+
+    db = _get_firestore_client()
+    logged: list[dict[str, Any]] = []
+    for doc in docs_to_write:
+        _, doc_ref = await db.collection(BLOOD_PRESSURE_COLLECTION).add(doc)
+        logged.append({"log_id": doc_ref.id, **doc})
+
+    sys_vals = [r["systolic_mmhg"] for r in logged]
+    dia_vals = [r["diastolic_mmhg"] for r in logged]
+    pulse_vals = [r["pulse_bpm"] for r in logged if r["pulse_bpm"] is not None]
+
+    return {
+        "status": "logged",
+        "timezone": tz_name,
+        "count": len(logged),
+        "log_ids": [r["log_id"] for r in logged],
+        "batch_averages": {
+            "systolic_mmhg": round(sum(sys_vals) / len(sys_vals), 1),
+            "diastolic_mmhg": round(sum(dia_vals) / len(dia_vals), 1),
+            "pulse_bpm": round(sum(pulse_vals) / len(pulse_vals), 1) if pulse_vals else None,
+        },
+        "readings": logged,
+    }
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def get_blood_pressure_logs(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    device: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """
+    Read blood pressure readings from Firestore (`blood_pressure_logs`) with summary stats
+    (count, averages, min/max, and per-day averages). Defaults to the last 30 days in USER_TIMEZONE.
+    """
+    _get_verified_token()
+    tz_name, zone = await _load_user_tz()
+    start, end = _default_date_range(start_date, end_date, default_days=30, tz=zone)
+    clamped_limit = max(1, min(int(limit), 500))
+    device_filter = device.strip().lower() if isinstance(device, str) and device.strip() else None
+
+    db = _get_firestore_client()
+    query = (
+        db.collection(BLOOD_PRESSURE_COLLECTION)
+        .where("date", ">=", start)
+        .where("date", "<=", end)
+    )
+
+    readings: list[dict[str, Any]] = []
+    async for snap in query.stream():
+        data = snap.to_dict() or {}
+        if device_filter and str(data.get("device") or "").strip().lower() != device_filter:
+            continue
+        readings.append({"log_id": snap.id, **data})
+
+    readings.sort(
+        key=lambda x: (str(x.get("timestamp") or x.get("date") or ""), str(x.get("created_at") or "")),
+        reverse=True,
+    )
+    readings = readings[:clamped_limit]
+
+    sys_vals = [int(r["systolic_mmhg"]) for r in readings if r.get("systolic_mmhg") is not None]
+    dia_vals = [int(r["diastolic_mmhg"]) for r in readings if r.get("diastolic_mmhg") is not None]
+    pulse_vals = [int(r["pulse_bpm"]) for r in readings if r.get("pulse_bpm") is not None]
+
+    by_day: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in readings:
+        day_key = str(r.get("date") or str(r.get("timestamp") or "")[:10] or "unknown")
+        by_day[day_key].append(r)
+
+    daily_averages: dict[str, dict[str, Any]] = {}
+    for day_key in sorted(by_day.keys()):
+        day_rows = by_day[day_key]
+        d_sys = [int(r["systolic_mmhg"]) for r in day_rows if r.get("systolic_mmhg") is not None]
+        d_dia = [int(r["diastolic_mmhg"]) for r in day_rows if r.get("diastolic_mmhg") is not None]
+        d_pul = [int(r["pulse_bpm"]) for r in day_rows if r.get("pulse_bpm") is not None]
+        daily_averages[day_key] = {
+            "count": len(day_rows),
+            "avg_systolic_mmhg": round(sum(d_sys) / len(d_sys), 1) if d_sys else None,
+            "avg_diastolic_mmhg": round(sum(d_dia) / len(d_dia), 1) if d_dia else None,
+            "avg_pulse_bpm": round(sum(d_pul) / len(d_pul), 1) if d_pul else None,
+        }
+
+    summary = {
+        "count": len(readings),
+        "avg_systolic_mmhg": round(sum(sys_vals) / len(sys_vals), 1) if sys_vals else None,
+        "avg_diastolic_mmhg": round(sum(dia_vals) / len(dia_vals), 1) if dia_vals else None,
+        "avg_pulse_bpm": round(sum(pulse_vals) / len(pulse_vals), 1) if pulse_vals else None,
+        "min_systolic_mmhg": min(sys_vals) if sys_vals else None,
+        "max_systolic_mmhg": max(sys_vals) if sys_vals else None,
+        "min_diastolic_mmhg": min(dia_vals) if dia_vals else None,
+        "max_diastolic_mmhg": max(dia_vals) if dia_vals else None,
+        "min_pulse_bpm": min(pulse_vals) if pulse_vals else None,
+        "max_pulse_bpm": max(pulse_vals) if pulse_vals else None,
+    }
+
+    return {
+        "timezone": tz_name,
+        "start_date": start,
+        "end_date": end,
+        "device_filter": device_filter,
+        "count": len(readings),
+        "summary": summary,
+        "daily_averages": daily_averages,
+        "readings": readings,
+    }
+
+
+@mcp.tool(annotations=DELETE_ANNOTATIONS)
+async def delete_blood_pressure_log(log_id: str) -> dict[str, Any]:
+    """Delete a logged blood pressure reading from Firestore by its `log_id`."""
+    _get_verified_token()
+    cleaned_id = log_id.strip()
+    if not cleaned_id:
+        raise ValueError("log_id is required.")
+
+    db = _get_firestore_client()
+    doc_ref = db.collection(BLOOD_PRESSURE_COLLECTION).document(cleaned_id)
+    snap = await doc_ref.get()
+    if not snap.exists:
+        return {"status": "not_found", "log_id": cleaned_id}
+    await doc_ref.delete()
+    return {"status": "deleted", "log_id": cleaned_id}
 
 
 def _create_http_app() -> Any:

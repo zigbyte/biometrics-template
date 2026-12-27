@@ -44,6 +44,9 @@ Google Cloud Run (your-service.run.app)
 | `log_mindfulness_session` | Firestore `mindfulness_logs` | Write · Log meditation/mindfulness (duration, Calm %, Stillness %, HR) |
 | `get_mindfulness_logs` | Firestore `mindfulness_logs` | Read · Last 14 days (total minutes, avg Calm/Stillness %) |
 | `delete_mindfulness_log` | Firestore `mindfulness_logs` | Delete · Remove a mindfulness log by `log_id` |
+| `log_blood_pressure` | Firestore `blood_pressure_logs` | Write · Log single or batch BP readings (systolic, diastolic, pulse, device, arm, posture, session_id) |
+| `get_blood_pressure_logs` | Firestore `blood_pressure_logs` | Read · Last 30 days BP readings, overall avg/min/max, and per-day averages |
+| `delete_blood_pressure_log` | Firestore `blood_pressure_logs` | Delete · Remove a blood pressure reading by `log_id` |
 | `delete_meals` | `nutrition-log` (`:batchDelete`) | Delete · Remove duplicate/mistyped meals by resource `name` |
 | `delete_hydration_logs` | `hydration-log` (`:batchDelete`) | Delete · Remove duplicate/mistyped water logs by resource `name` |
 | `log_daily_checkin` | Firestore `daily_checkins` | Write · Daily soreness (0-10), cramp warning, energy, waist (in/cm), notes |
