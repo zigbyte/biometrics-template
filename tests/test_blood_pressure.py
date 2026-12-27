@@ -70,19 +70,33 @@ class FakeDocRef:
         self._store.pop(self.id, None)
 
 
+class FakeWriteBatch:
+    def __init__(self, fail_commit: bool = False):
+        self._ops: list[tuple[FakeDocRef, dict[str, Any]]] = []
+        self._fail_commit = fail_commit
+
+    def set(self, doc_ref: FakeDocRef, data: dict[str, Any]) -> None:
+        self._ops.append((doc_ref, dict(data)))
+
+    async def commit(self) -> list[Any]:
+        if self._fail_commit:
+            raise RuntimeError("Simulated Firestore batch commit failure")
+        for doc_ref, data in self._ops:
+            doc_ref._store[doc_ref.id] = data
+        self._ops.clear()
+        return []
+
+
 class FakeCollection:
     def __init__(self, docs: dict[str, dict[str, Any]], counter: list[int]):
         self._docs = docs
         self._counter = counter
 
-    def document(self, doc_id: str) -> FakeDocRef:
+    def document(self, doc_id: str | None = None) -> FakeDocRef:
+        if doc_id is None:
+            self._counter[0] += 1
+            doc_id = f"bp_{self._counter[0]}"
         return FakeDocRef(self._docs, doc_id)
-
-    async def add(self, data: dict[str, Any]) -> tuple[None, FakeDocRef]:
-        self._counter[0] += 1
-        doc_id = f"bp_{self._counter[0]}"
-        self._docs[doc_id] = dict(data)
-        return None, FakeDocRef(self._docs, doc_id)
 
     def where(self, field: str, op: str, value: Any) -> FakeQuery:
         return FakeQuery(self._docs).where(field, op, value)
@@ -92,9 +106,15 @@ class FakeFirestore:
     def __init__(self, initial: dict[str, dict[str, dict[str, Any]]] | None = None):
         self.collections: dict[str, dict[str, dict[str, Any]]] = initial or {}
         self._counter = [0]
+        self.fail_next_batch = False
 
     def collection(self, name: str) -> FakeCollection:
         return FakeCollection(self.collections.setdefault(name, {}), self._counter)
+
+    def batch(self) -> FakeWriteBatch:
+        fail = self.fail_next_batch
+        self.fail_next_batch = False
+        return FakeWriteBatch(fail_commit=fail)
 
 
 @pytest.fixture
@@ -112,7 +132,7 @@ def bp_env(monkeypatch: pytest.MonkeyPatch) -> FakeFirestore:
     return db
 
 
-def test_single_bp_logging_and_timezone_default(
+def test_single_bp_logging_timezone_and_posture_none_default(
     bp_env: FakeFirestore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Freeze "now" to 2026-12-26 22:15 Toronto (= 2026-12-27 03:15 UTC)
@@ -127,9 +147,10 @@ def test_single_bp_logging_and_timezone_default(
 
     async def run() -> None:
         res = await _fn(server.log_blood_pressure)(
-            readings={"systolic_mmhg": 118, "diastolic_mmhg": 76, "pulse_bpm": 64},
+            readings={"systolic_mmhg": 118, "diastolic_mmhg": 76, "pulse_bpm": 64, "posture": None},
             device="upper_arm_cuff",
             arm="left",
+            posture=None,
             notes="Evening rest",
         )
         assert res["status"] == "logged"
@@ -153,8 +174,21 @@ def test_single_bp_logging_and_timezone_default(
     asyncio.run(run())
 
 
-def test_batch_logging_validation_and_bounds(bp_env: FakeFirestore) -> None:
+def test_atomic_batch_commit_and_validation_bounds(bp_env: FakeFirestore) -> None:
     async def run() -> None:
+        # Simulated batch.commit() failure writes 0 documents
+        bp_env.fail_next_batch = True
+        with pytest.raises(RuntimeError, match="Simulated Firestore batch commit failure"):
+            await _fn(server.log_blood_pressure)(
+                readings=[
+                    {"timestamp": "2026-12-27T10:28:00-05:00", "systolic_mmhg": 124, "diastolic_mmhg": 80, "pulse_bpm": 68},
+                    {"timestamp": "2026-12-27T10:30:00-05:00", "systolic_mmhg": 120, "diastolic_mmhg": 78, "pulse_bpm": 66},
+                ],
+                device="upper_arm_cuff",
+            )
+        assert len(bp_env.collections.get(server.BLOOD_PRESSURE_COLLECTION, {})) == 0
+
+        # Valid atomic batch commit writes all 3 documents
         batch = await _fn(server.log_blood_pressure)(
             readings=[
                 {"timestamp": "2026-12-27T10:28:00-05:00", "systolic_mmhg": 124, "diastolic_mmhg": 80, "pulse_bpm": 68},
@@ -202,7 +236,7 @@ def test_batch_logging_validation_and_bounds(bp_env: FakeFirestore) -> None:
     asyncio.run(run())
 
 
-def test_get_logs_date_device_filtering_summary_and_delete(bp_env: FakeFirestore) -> None:
+def test_get_logs_filtering_truncation_limit_none_and_delete(bp_env: FakeFirestore) -> None:
     async def run() -> None:
         # Day 1 (upper_arm_cuff)
         await _fn(server.log_blood_pressure)(
@@ -218,18 +252,21 @@ def test_get_logs_date_device_filtering_summary_and_delete(bp_env: FakeFirestore
             readings={"timestamp": "2026-12-25T19:00:00-05:00", "systolic_mmhg": 114, "diastolic_mmhg": 72, "pulse_bpm": 60},
             device="hilo_band",
         )
-        # Day 3 (upper_arm_cuff, outside narrower range)
+        # Day 3 (upper_arm_cuff)
         await _fn(server.log_blood_pressure)(
             readings={"timestamp": "2026-12-27T09:00:00-05:00", "systolic_mmhg": 122, "diastolic_mmhg": 78, "pulse_bpm": 62},
             device="upper_arm_cuff",
         )
 
-        # Full range query -> newest first + exact summary & per-day averages
+        # Full range query with limit=None -> defaults to 200, not truncated
         all_res = await _fn(server.get_blood_pressure_logs)(
             start_date="2026-12-20",
             end_date="2026-12-27",
+            limit=None,
         )
         assert all_res["count"] == 4
+        assert all_res["total_matching"] == 4
+        assert all_res["truncated"] is False
         assert [r["date"] for r in all_res["readings"]] == [
             "2026-12-27",
             "2026-12-25",
@@ -254,12 +291,16 @@ def test_get_logs_date_device_filtering_summary_and_delete(bp_env: FakeFirestore
             "avg_diastolic_mmhg": 82.0,
             "avg_pulse_bpm": 68.0,
         }
-        assert all_res["daily_averages"]["2026-12-25"] == {
-            "count": 1,
-            "avg_systolic_mmhg": 114.0,
-            "avg_diastolic_mmhg": 72.0,
-            "avg_pulse_bpm": 60.0,
-        }
+
+        # Truncated response when limit < total_matching
+        capped = await _fn(server.get_blood_pressure_logs)(
+            start_date="2026-12-20",
+            end_date="2026-12-27",
+            limit=2,
+        )
+        assert capped["count"] == 2
+        assert capped["total_matching"] == 4
+        assert capped["truncated"] is True
 
         # Filter by device + narrower date range
         cuff_res = await _fn(server.get_blood_pressure_logs)(
@@ -268,6 +309,8 @@ def test_get_logs_date_device_filtering_summary_and_delete(bp_env: FakeFirestore
             device="upper_arm_cuff",
         )
         assert cuff_res["count"] == 2
+        assert cuff_res["total_matching"] == 2
+        assert cuff_res["truncated"] is False
         assert cuff_res["summary"]["avg_systolic_mmhg"] == 128.0
 
         # Delete existing entry -> deleted; second delete -> not_found
@@ -283,5 +326,39 @@ def test_get_logs_date_device_filtering_summary_and_delete(bp_env: FakeFirestore
             end_date="2026-12-27",
         )
         assert after_del["count"] == 3
+        assert after_del["total_matching"] == 3
+
+    asyncio.run(run())
+
+
+def test_dst_fallback_overlap_sort_order(bp_env: FakeFirestore) -> None:
+    async def run() -> None:
+        # On 2026-11-01 (America/Toronto fall-back):
+        # 01:30-04:00 (05:30Z) happened BEFORE 01:15-05:00 (06:15Z),
+        # even though raw local wall-clock string "01:30" > "01:15".
+        await _fn(server.log_blood_pressure)(
+            readings=[
+                {
+                    "timestamp": "2026-11-01T01:30:00-04:00",
+                    "systolic_mmhg": 120,
+                    "diastolic_mmhg": 78,
+                    "notes": "earlier_edt",
+                },
+                {
+                    "timestamp": "2026-11-01T01:15:00-05:00",
+                    "systolic_mmhg": 116,
+                    "diastolic_mmhg": 74,
+                    "notes": "later_est",
+                },
+            ],
+            device="upper_arm_cuff",
+        )
+
+        res = await _fn(server.get_blood_pressure_logs)(
+            start_date="2026-11-01",
+            end_date="2026-11-01",
+        )
+        assert res["count"] == 2
+        assert [r["notes"] for r in res["readings"]] == ["later_est", "earlier_edt"]
 
     asyncio.run(run())

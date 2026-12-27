@@ -4925,7 +4925,7 @@ async def log_blood_pressure(
 
     default_device = device.strip() if isinstance(device, str) and device.strip() else None
     default_arm = _normalize_bp_enum(arm, "arm", VALID_BP_ARMS)
-    default_posture = _normalize_bp_enum(posture, "posture", VALID_BP_POSTURES)
+    default_posture = _normalize_bp_enum(posture, "posture", VALID_BP_POSTURES) or "seated"
     default_session_id = session_id.strip() if isinstance(session_id, str) and session_id.strip() else None
     default_notes = notes.strip() if isinstance(notes, str) and notes.strip() else None
 
@@ -4962,7 +4962,7 @@ async def log_blood_pressure(
             else default_arm
         )
         item_posture = (
-            _normalize_bp_enum(raw.get("posture"), "posture", VALID_BP_POSTURES)
+            _normalize_bp_enum(raw.get("posture"), "posture", VALID_BP_POSTURES) or default_posture
             if "posture" in raw and raw.get("posture") is not None
             else default_posture
         )
@@ -4996,10 +4996,14 @@ async def log_blood_pressure(
         )
 
     db = _get_firestore_client()
+    col = db.collection(BLOOD_PRESSURE_COLLECTION)
+    batch = db.batch()
     logged: list[dict[str, Any]] = []
     for doc in docs_to_write:
-        _, doc_ref = await db.collection(BLOOD_PRESSURE_COLLECTION).add(doc)
+        doc_ref = col.document()
+        batch.set(doc_ref, doc)
         logged.append({"log_id": doc_ref.id, **doc})
+    await batch.commit()
 
     sys_vals = [r["systolic_mmhg"] for r in logged]
     dia_vals = [r["diastolic_mmhg"] for r in logged]
@@ -5019,12 +5023,28 @@ async def log_blood_pressure(
     }
 
 
+def _bp_timestamp_epoch(raw_ts: Any, zone: ZoneInfo) -> float:
+    """Convert an ISO-8601 timestamp (or YYYY-MM-DD date) to UTC epoch seconds for DST-safe sorting."""
+    if not raw_ts:
+        return float("-inf")
+    text = str(raw_ts).strip()
+    if not text:
+        return float("-inf")
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=zone)
+        return dt.astimezone(timezone.utc).timestamp()
+    except ValueError:
+        return float("-inf")
+
+
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def get_blood_pressure_logs(
     start_date: str | None = None,
     end_date: str | None = None,
     device: str | None = None,
-    limit: int = 50,
+    limit: int | None = 200,
 ) -> dict[str, Any]:
     """
     Read blood pressure readings from Firestore (`blood_pressure_logs`) with summary stats
@@ -5033,7 +5053,8 @@ async def get_blood_pressure_logs(
     _get_verified_token()
     tz_name, zone = await _load_user_tz()
     start, end = _default_date_range(start_date, end_date, default_days=30, tz=zone)
-    clamped_limit = max(1, min(int(limit), 500))
+    effective_limit = 200 if limit is None else int(limit)
+    clamped_limit = max(1, min(effective_limit, 500))
     device_filter = device.strip().lower() if isinstance(device, str) and device.strip() else None
 
     db = _get_firestore_client()
@@ -5051,10 +5072,15 @@ async def get_blood_pressure_logs(
         readings.append({"log_id": snap.id, **data})
 
     readings.sort(
-        key=lambda x: (str(x.get("timestamp") or x.get("date") or ""), str(x.get("created_at") or "")),
+        key=lambda x: (
+            _bp_timestamp_epoch(x.get("timestamp") or x.get("date"), zone),
+            _bp_timestamp_epoch(x.get("created_at"), timezone.utc),
+        ),
         reverse=True,
     )
+    total_matching = len(readings)
     readings = readings[:clamped_limit]
+    truncated = total_matching > len(readings)
 
     sys_vals = [int(r["systolic_mmhg"]) for r in readings if r.get("systolic_mmhg") is not None]
     dia_vals = [int(r["diastolic_mmhg"]) for r in readings if r.get("diastolic_mmhg") is not None]
@@ -5097,6 +5123,8 @@ async def get_blood_pressure_logs(
         "end_date": end,
         "device_filter": device_filter,
         "count": len(readings),
+        "total_matching": total_matching,
+        "truncated": truncated,
         "summary": summary,
         "daily_averages": daily_averages,
         "readings": readings,
